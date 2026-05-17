@@ -1,0 +1,6 @@
+Flask
+numpy
+Pillow
+requests
+onnxruntime
+PyExecJS
