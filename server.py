@@ -359,9 +359,12 @@ def slide():
     slide_badtime = 0
     validate = ""
     
-    # 优先使用 gtlv 库（准确率更高）
+    # 优先使用 gtlv；若当前挑战响应不兼容或识别失败，再回退到 ddddocr。
     if gtlv_available:
         validate = slide_with_gtlv(gt, challenge)
+        if not validate and slide_det is not None:
+            print("gtlv 未能处理当前滑块，回退到 ddddocr 模式")
+            validate = slide_with_ddddocr(gt, challenge)
     elif slide_det is not None:
         validate = slide_with_ddddocr(gt, challenge)
     else:
