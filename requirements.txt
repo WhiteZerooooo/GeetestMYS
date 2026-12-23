@@ -5,12 +5,11 @@ requests
 onnxruntime
 PyExecJS
 
-# 滑块验证码（可选，二选一或都装）
-# 方案1: gtlv - 极验 V3 完整滑块求解（推荐，准确率高）
-# gtlv>=0.1.5
+# 滑块验证码 - gtlv（极验 V3 完整求解，推荐）
+gtlv>=0.1.5
 
-# 方案2: ddddocr - 通用滑块缺口识别（轻量级）
-# ddddocr>=1.4.0
+# 滑块验证码 - ddddocr（通用缺口识别，备用/辅助）
+ddddocr>=1.4.0
 
-# 连线/多类型验证码（极验 V4，可选）
-# wulu-geetest-bypass[all]>=0.3.0
+# 连线(multilink/match)及多类型验证码 - 极验 V4
+wulu-geetest-bypass[all]>=0.3.0
