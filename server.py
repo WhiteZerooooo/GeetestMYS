@@ -40,16 +40,19 @@ except ImportError:
 except Exception as e:
     print(f"ddddocr 加载失败: {e}")
 
-# 尝试加载 gtlv 用于完整的极验 V3 滑块验证
+# 尝试加载 gtlv 用于极验 V3 点选(文字点选/fullpage/word) + 滑块验证
+# gtlv 支持自动判断验证码类型（click 或 slide）
 gtlv_available = False
+gtlv_client = None
 try:
     # pyrefly: ignore[missing-import]
     from gtlv import Client
     gtlv_available = True
-    print("gtlv 滑块验证模块加载成功")
+    print("gtlv 模块加载成功 (支持 click 文字点选 + slide 滑块，自动判型)")
 except ImportError:
-    print("提示: 未安装 gtlv，滑块验证将使用 ddddocr + 自定义轨迹模式。")
-    print("      如需更高准确率的滑块验证，请执行: pip install gtlv")
+    print("提示: 未安装 gtlv。")
+    print("      gtlv 支持极验 V3 文字点选(fullpage/word)和滑块验证，自动判型，准确率高。")
+    print("      请执行: pip install gtlv")
 except Exception as e:
     print(f"gtlv 加载失败: {e}")
 
@@ -332,6 +335,117 @@ def do_verify(codes, pic, gt, challenge, c, s):
             return Geetest(gt, challenge, c, s, True)
         else:
             return ""
+
+
+# ============================================================
+# gtlv 通用 V3 求解 (click 文字点选/fullpage + slide 滑块，自动判型)
+# ============================================================
+
+def gtlv_solve(gt, challenge, max_attempts=3):
+    """使用 gtlv 库进行极验 V3 验证（自动判断类型：click 或 slide）
+    
+    gtlv 支持:
+      - click: 文字点选 (fullpage/word/icon)
+      - slide: 滑块拼图
+    自动识别验证码类型，无需手动指定。
+    
+    返回: (validate, captcha_type) 元组
+    """
+    async def _solve():
+        async with Client(max_attempts=max_attempts) as client:
+            result = await client.solve(gt, challenge)
+            validate = result.validate if hasattr(result, 'validate') else ""
+            captcha_type = result.captcha_type if hasattr(result, 'captcha_type') else "unknown"
+            return validate, captcha_type
+    
+    try:
+        validate, captcha_type = asyncio.run(_solve())
+        return validate, captcha_type
+    except Exception as e:
+        print(f"gtlv 求解失败: {e}")
+        return "", str(e)
+
+
+@app.route('/click', methods=['GET'])
+@app.route('/fullpage', methods=['GET'])
+@app.route('/word', methods=['GET'])
+def click():
+    """文字点选(全屏/word/fullpage)验证码接口（V3）
+    
+    使用 gtlv 自动识别并求解文字点选验证码。
+    接口别名: /click, /fullpage, /word
+    
+    参数:
+        gt: 极验 gt 参数
+        challenge: 极验 challenge 参数
+    
+    返回:
+        validate: 验证通过后的 validate 字符串
+        captcha_type: 验证码类型 (click/slide)
+    """
+    gt = request.args.get('gt')
+    challenge = request.args.get('challenge')
+    
+    if not gt or not challenge:
+        return jsonify({"error": "gt 和 challenge 参数不能为空"}), 400
+    
+    if not gtlv_available:
+        return jsonify({
+            "error": "文字点选验证模块未安装",
+            "hint": "请执行: pip install gtlv",
+            "note": "文字点选(fullpage/word)验证码基于 gtlv，使用 YOLO 检测 + 特征匹配"
+        }), 500
+    
+    validate, captcha_type = gtlv_solve(gt, challenge, max_attempts=3)
+    
+    res = {
+        "gt": gt,
+        "challenge": challenge,
+        "validate": validate,
+        "captcha_type": captcha_type
+    }
+    
+    return jsonify({"msg": "", "data": res})
+
+
+@app.route('/auto', methods=['GET'])
+@app.route('/gtlv', methods=['GET'])
+def auto_solve():
+    """自动判型验证接口（V3，基于 gtlv）
+    
+    自动判断验证码类型（文字点选 click 或滑块 slide）并求解。
+    接口别名: /auto, /gtlv
+    
+    参数:
+        gt: 极验 gt 参数
+        challenge: 极验 challenge 参数
+    
+    返回:
+        validate: 验证通过后的 validate 字符串
+        captcha_type: 自动识别的验证码类型 (click/slide)
+    """
+    gt = request.args.get('gt')
+    challenge = request.args.get('challenge')
+    
+    if not gt or not challenge:
+        return jsonify({"error": "gt 和 challenge 参数不能为空"}), 400
+    
+    if not gtlv_available:
+        return jsonify({
+            "error": "gtlv 模块未安装",
+            "hint": "请执行: pip install gtlv"
+        }), 500
+    
+    validate, captcha_type = gtlv_solve(gt, challenge, max_attempts=3)
+    
+    res = {
+        "gt": gt,
+        "challenge": challenge,
+        "validate": validate,
+        "captcha_type": captcha_type
+    }
+    
+    return jsonify({"msg": "", "data": res})
 
 
 # ============================================================
@@ -758,14 +872,16 @@ def verify():
     """统一验证接口，根据参数自动判断类型
     
     参数:
-        type: 验证码类型 (nine/slide/match/multilink)
-        gt: 极验 V3 gt 参数（nine/slide 使用）
-        challenge: 极验 V3 challenge 参数（nine/slide 使用）
+        type: 验证码类型 (nine/slide/click/fullpage/word/auto/match/multilink)
+        gt: 极验 V3 gt 参数（nine/slide/click 使用）
+        challenge: 极验 V3 challenge 参数（nine/slide/click 使用）
         captcha_id: 极验 V4 captcha_id（match/multilink 使用）
     
     示例:
         /verify?type=nine&gt=xxx&challenge=xxx
         /verify?type=slide&gt=xxx&challenge=xxx
+        /verify?type=click&gt=xxx&challenge=xxx
+        /verify?type=auto&gt=xxx&challenge=xxx
         /verify?type=match&captcha_id=xxx
     """
     verify_type = request.args.get('type', 'nine')
@@ -774,6 +890,10 @@ def verify():
         return nine()
     elif verify_type == 'slide':
         return slide()
+    elif verify_type in ('click', 'fullpage', 'word'):
+        return click()
+    elif verify_type in ('auto', 'gtlv'):
+        return auto_solve()
     elif verify_type in ('match', 'multilink'):
         return multilink()
     else:
@@ -791,9 +911,11 @@ def health():
         "status": "ok",
         "modules": {
             "nine": "available",
+            "gtlv (click+slide)": "available" if gtlv_available else "unavailable",
+            "click/fullpage/word": "available" if gtlv_available else "unavailable",
             "slide": "available" if (gtlv_available or slide_det is not None) else "unavailable",
             "slide_mode": "gtlv" if gtlv_available else ("ddddocr" if slide_det is not None else "none"),
-            "match/multilink": "available" if wulu_available else "unavailable"
+            "match/multilink (V4)": "available" if wulu_available else "unavailable"
         }
     })
 
@@ -802,25 +924,32 @@ if __name__ == '__main__':
     print("=" * 60)
     print("GeetestMYS - 极验验证码服务")
     print("=" * 60)
-    print(f"九宫格(nine): 已启用")
+    print(f"九宫格(nine): 已启用 (ONNX ResNet18)")
     if gtlv_available:
+        print(f"文字点选(click/fullpage/word): 已启用 (gtlv YOLO+特征匹配)")
         print(f"滑块(slide): 已启用 (gtlv 模式)")
-    elif slide_det is not None:
-        print(f"滑块(slide): 已启用 (ddddocr 模式，建议安装 gtlv 提高准确率)")
     else:
-        print(f"滑块(slide): 未启用 (请安装 ddddocr 或 gtlv)")
+        print(f"文字点选(click/fullpage/word): 未启用 (请安装 gtlv)")
+        if slide_det is not None:
+            print(f"滑块(slide): 已启用 (ddddocr 模式，建议安装 gtlv 提高准确率)")
+        else:
+            print(f"滑块(slide): 未启用 (请安装 ddddocr 或 gtlv)")
     if wulu_available:
         print(f"连线(match/multilink): 已启用 (wulu-geetest-bypass V4)")
     else:
         print(f"连线(match/multilink): 未启用 (请安装 wulu-geetest-bypass[all])")
     print("=" * 60)
     print("API 接口:")
-    print("  GET /nine?gt=xxx&challenge=xxx     - 九宫格验证码")
-    print("  GET /slide?gt=xxx&challenge=xxx    - 滑块验证码")
-    print("  GET /match?captcha_id=xxx           - 连线验证码(V4)")
-    print("  GET /multilink?captcha_id=xxx       - 连线验证码(V4, 别名)")
-    print("  GET /verify?type=xxx&...            - 统一接口")
-    print("  GET /health                          - 健康检查")
+    print("  GET /nine?gt=xxx&challenge=xxx        - 九宫格验证码")
+    print("  GET /click?gt=xxx&challenge=xxx       - 文字点选(fullpage/word)")
+    print("  GET /fullpage?gt=xxx&challenge=xxx    - 文字点选(别名)")
+    print("  GET /word?gt=xxx&challenge=xxx        - 文字点选(别名)")
+    print("  GET /slide?gt=xxx&challenge=xxx       - 滑块验证码")
+    print("  GET /auto?gt=xxx&challenge=xxx        - 自动判型(click/slide)")
+    print("  GET /match?captcha_id=xxx              - 连线验证码(V4)")
+    print("  GET /multilink?captcha_id=xxx          - 连线验证码(V4, 别名)")
+    print("  GET /verify?type=xxx&...               - 统一接口")
+    print("  GET /health                             - 健康检查")
     print("=" * 60)
     
     app.run(host='0.0.0.0', port=8001)

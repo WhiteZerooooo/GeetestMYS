@@ -1,6 +1,6 @@
 # GeetestMYS - 米游社极验验证码服务
 
-本项目是一个专门针对米游社（Geetest 极验）验证码的验证及求解服务。支持**九宫格点选**、**滑块拼图**和**连线(match/multilink)** 三种验证码类型，通过 ONNX 神经网络和开源识别库进行本地化图像识别，并结合 JS 生成极验轨迹与校验参数 `w`，提供高效的 API 接口来完成自动化验证流程。
+本项目是一个专门针对米游社（Geetest 极验）验证码的验证及求解服务。支持**九宫格点选**、**文字点选（fullpage/word）**、**滑块拼图**和**连线(match/multilink)** 等多种验证码类型，通过 ONNX 神经网络和开源识别库进行本地化图像识别，并结合 JS 生成极验轨迹与校验参数 `w`，提供高效的 API 接口来完成自动化验证流程。
 
 ---
 
@@ -22,7 +22,7 @@ GeetestMYS/
 ├── main.js               # 极验 V3 九宫格 w 参数生成与轨迹模拟核心 JS 逻辑
 ├── slide_w.js            # 滑块验证码轨迹生成辅助 JS
 ├── requirements.txt      # Python 依赖清单
-├── server.py             # Flask Web 服务入口（支持九宫格/滑块/连线三种验证码）
+├── server.py             # Flask Web 服务入口（支持九宫格/文字点选/滑块/连线）
 └── README.md             # 本说明文档
 ```
 
@@ -33,50 +33,23 @@ GeetestMYS/
 ### 1. 安装 Node.js
 为保证 `PyExecJS` 能够正常执行复杂的 JS 轨迹计算，您的系统中必须安装 **Node.js**（推荐 16.x 或以上版本）。
 
-### 2. 安装基础 Python 依赖
+### 2. 安装全部依赖
 ```bash
 pip install -r requirements.txt
 ```
 
-### 3. 安装滑块验证码支持（可选）
+> **requirements.txt 已包含全部依赖**：Flask、ONNX（九宫格）、gtlv（文字点选+滑块）、ddddocr（备用滑块识别）、wulu-geetest-bypass（V4 连线）。
 
-**方案 A：使用 gtlv（推荐，准确率高）**
+### 3. 依赖说明
 
-gtlv 是极验 V3 点选与滑动验证码的 Python 本地求解库，Rust 核心实现，准确率高。
+| 依赖 | 用途 | 必选 |
+|---|---|---|
+| Flask + onnxruntime | 九宫格验证码 | ✅ |
+| **gtlv** | 文字点选(fullpage/word) + 滑块，自动判型，Rust 核心，准确率高 | ✅ |
+| ddddocr | 通用滑块缺口识别（备用） | ✅ |
+| wulu-geetest-bypass[all] | 极验 V4 连线(match/multilink)等7种类型 | ✅ |
 
-[$TRAE_REF](https://pypi.org/project/gtlv/)
-
-```bash
-pip install gtlv
-```
-
-> **要求**：Python 3.10+
-
-**方案 B：使用 ddddocr（轻量级）**
-
-ddddocr 是通用验证码识别 OCR 库，支持滑块缺口识别。
-
-[$TRAE_REF](https://pypi.org/project/ddddocr/)
-
-```bash
-pip install ddddocr
-```
-
-> **注意**：ddddocr 模式仅做缺口识别，w 参数生成为简化版本，准确率可能不如 gtlv。
-
-### 4. 安装连线(multilink)验证码支持（可选）
-
-连线验证码（match）是极验 V4 的验证码类型，使用 `wulu-geetest-bypass` 库实现。
-
-[$TRAE_REF](https://github.com/wulu007/geetest-bypass)
-
-```bash
-pip install "wulu-geetest-bypass[all]"
-```
-
-> **要求**：Python 3.11+
-> 
-> **注意**：连线(match/multilink)是极验 V4 的类型，使用 `captcha_id` 而非 `gt+challenge`。
+> **gtlv 是核心**：同时支持文字点选和滑块两种 V3 验证码，自动判断类型，准确率最高。
 
 ---
 
@@ -93,17 +66,22 @@ python server.py
 ============================================================
 GeetestMYS - 极验验证码服务
 ============================================================
-九宫格(nine): 已启用
+九宫格(nine): 已启用 (ONNX ResNet18)
+文字点选(click/fullpage/word): 已启用 (gtlv YOLO+特征匹配)
 滑块(slide): 已启用 (gtlv 模式)
 连线(match/multilink): 已启用 (wulu-geetest-bypass V4)
 ============================================================
 API 接口:
-  GET /nine?gt=xxx&challenge=xxx     - 九宫格验证码
-  GET /slide?gt=xxx&challenge=xxx    - 滑块验证码
-  GET /match?captcha_id=xxx           - 连线验证码(V4)
-  GET /multilink?captcha_id=xxx       - 连线验证码(V4, 别名)
-  GET /verify?type=xxx&...            - 统一接口
-  GET /health                          - 健康检查
+  GET /nine?gt=xxx&challenge=xxx        - 九宫格验证码
+  GET /click?gt=xxx&challenge=xxx       - 文字点选(fullpage/word)
+  GET /fullpage?gt=xxx&challenge=xxx    - 文字点选(别名)
+  GET /word?gt=xxx&challenge=xxx        - 文字点选(别名)
+  GET /slide?gt=xxx&challenge=xxx       - 滑块验证码
+  GET /auto?gt=xxx&challenge=xxx        - 自动判型(click/slide)
+  GET /match?captcha_id=xxx              - 连线验证码(V4)
+  GET /multilink?captcha_id=xxx          - 连线验证码(V4, 别名)
+  GET /verify?type=xxx&...               - 统一接口
+  GET /health                             - 健康检查
 ============================================================
 ```
 
@@ -118,16 +96,20 @@ GET /health
   "status": "ok",
   "modules": {
     "nine": "available",
+    "gtlv (click+slide)": "available",
+    "click/fullpage/word": "available",
     "slide": "available",
     "slide_mode": "gtlv",
-    "match/multilink": "available"
+    "match/multilink (V4)": "available"
   }
 }
 ```
 
-### 3. API 调用说明
+---
 
-#### 3.1 九宫格验证码（原有功能）
+## 📡 API 接口说明
+
+### 3.1 九宫格验证码（nine）
 
 - **请求路径**：`/nine`
 - **请求方法**：`GET`
@@ -157,7 +139,83 @@ http://127.0.0.1:8001/nine?gt=f1ef97c0f16f3938cf38a0a86f78bc0f&challenge=5c1b697
 
 ---
 
-#### 3.2 滑块验证码（新增）
+### 3.2 文字点选验证码（click/fullpage/word）⭐ 新增
+
+> 基于 **gtlv** 实现，使用 YOLO 检测 + Siamese 特征匹配，准确率高。
+> 支持的别名：`/click`、`/fullpage`、`/word`
+
+- **请求路径**：`/click` 或 `/fullpage` 或 `/word`
+- **请求方法**：`GET`
+- **请求参数**：
+  
+  | 参数名 | 类型 | 必填 | 描述 |
+  | :--- | :--- | :--- | :--- |
+  | `gt` | string | 是 | 极验 V3 gt 参数 |
+  | `challenge` | string | 是 | 极验 V3 challenge 参数 |
+
+**请求示例**：
+```http
+http://127.0.0.1:8001/click?gt=f1ef97c0f16f3938cf38a0a86f78bc0f&challenge=5c1b6973e6a0d0d8291fbc5cb54f15d2
+http://127.0.0.1:8001/fullpage?gt=f1ef97c0f16f3938cf38a0a86f78bc0f&challenge=5c1b6973e6a0d0d8291fbc5cb54f15d2
+```
+
+**响应示例（成功）**：
+```json
+{
+  "msg": "",
+  "data": {
+    "gt": "f1ef97c0f16f3938cf38a0a86f78bc0f",
+    "challenge": "5c1b6973e6a0d0d8291fbc5cb54f15d2",
+    "validate": "xxx...",
+    "captcha_type": "click"
+  }
+}
+```
+
+> **说明**：
+> - 使用 gtlv 的 YOLO 检测 + 特征匹配算法识别文字点选验证码
+> - 自动根据提示框宽高比确定提示字数，以矩形最优指派跳过干扰字
+> - 自动重试最多 3 次
+
+---
+
+### 3.3 自动判型接口（auto/gtlv）
+
+> 不知道是什么类型？用这个接口自动判断！
+> gtlv 会自动识别是文字点选(click)还是滑块(slide)，然后求解。
+
+- **请求路径**：`/auto` 或 `/gtlv`
+- **请求方法**：`GET`
+- **请求参数**：
+  
+  | 参数名 | 类型 | 必填 | 描述 |
+  | :--- | :--- | :--- | :--- |
+  | `gt` | string | 是 | 极验 V3 gt 参数 |
+  | `challenge` | string | 是 | 极验 V3 challenge 参数 |
+
+**请求示例**：
+```http
+http://127.0.0.1:8001/auto?gt=f1ef97c0f16f3938cf38a0a86f78bc0f&challenge=5c1b6973e6a0d0d8291fbc5cb54f15d2
+```
+
+**响应示例（成功）**：
+```json
+{
+  "msg": "",
+  "data": {
+    "gt": "f1ef97c0f16f3938cf38a0a86f78bc0f",
+    "challenge": "5c1b6973e6a0d0d8291fbc5cb54f15d2",
+    "validate": "xxx...",
+    "captcha_type": "click"
+  }
+}
+```
+
+> **captcha_type 字段**：返回 `"click"` 表示是文字点选，返回 `"slide"` 表示是滑块。
+
+---
+
+### 3.4 滑块验证码（slide）
 
 - **请求路径**：`/slide`
 - **请求方法**：`GET`
@@ -186,13 +244,12 @@ http://127.0.0.1:8001/slide?gt=f1ef97c0f16f3938cf38a0a86f78bc0f&challenge=5c1b69
 ```
 
 > **说明**：
-> - 如果安装了 `gtlv`，自动使用 gtlv 模式（推荐，准确率高）
-> - 如果仅安装了 `ddddocr`，使用 ddddocr 模式（缺口识别 + 简化 w 参数）
-> - 如果都没安装，返回错误提示
+> - 优先使用 gtlv 模式（推荐，准确率高）
+> - gtlv 不可用时回退到 ddddocr 模式（缺口识别 + 简化 w 参数）
 
 ---
 
-#### 3.3 连线(multilink/match)验证码（新增）
+### 3.5 连线(multilink/match)验证码
 
 > **重要**：连线验证码是极验 **V4** 的类型，使用 `captcha_id` 而非 `gt+challenge`。
 
@@ -237,7 +294,7 @@ http://127.0.0.1:8001/match?captcha_id=e392e1d7fd421dc63325744d5a2b9c73
 
 ---
 
-#### 3.4 统一接口
+### 3.6 统一接口
 
 - **请求路径**：`/verify`
 - **请求方法**：`GET`
@@ -245,14 +302,27 @@ http://127.0.0.1:8001/match?captcha_id=e392e1d7fd421dc63325744d5a2b9c73
   
   | 参数名 | 类型 | 必填 | 描述 |
   | :--- | :--- | :--- | :--- |
-  | `type` | string | 是 | 验证码类型：`nine` / `slide` / `match` / `multilink` |
-  | `gt` | string | 否 | V3 gt 参数（nine/slide 需要） |
-  | `challenge` | string | 否 | V3 challenge 参数（nine/slide 需要） |
+  | `type` | string | 是 | 验证码类型，见下方说明 |
+  | `gt` | string | 否 | V3 gt 参数（nine/slide/click/auto 需要） |
+  | `challenge` | string | 否 | V3 challenge 参数（nine/slide/click/auto 需要） |
   | `captcha_id` | string | 否 | V4 captcha_id（match/multilink 需要） |
+
+**type 可选值**：
+
+| type 值 | 验证码类型 | 版本 | 参数 |
+|---|---|---|---|
+| `nine` | 九宫格点选 | V3 | gt + challenge |
+| `click` / `fullpage` / `word` | 文字点选 | V3 | gt + challenge |
+| `slide` | 滑块拼图 | V3 | gt + challenge |
+| `auto` / `gtlv` | 自动判型（click/slide） | V3 | gt + challenge |
+| `match` / `multilink` | 连线 | V4 | captcha_id |
 
 **请求示例**：
 ```http
+http://127.0.0.1:8001/verify?type=nine&gt=xxx&challenge=xxx
+http://127.0.0.1:8001/verify?type=click&gt=xxx&challenge=xxx
 http://127.0.0.1:8001/verify?type=slide&gt=xxx&challenge=xxx
+http://127.0.0.1:8001/verify?type=auto&gt=xxx&challenge=xxx
 http://127.0.0.1:8001/verify?type=match&captcha_id=xxx
 ```
 
@@ -262,33 +332,54 @@ http://127.0.0.1:8001/verify?type=match&captcha_id=xxx
 
 本项目整合了以下优秀的开源验证码解决方案：
 
-| 项目 | 用途 | 来源 |
-|---|---|---|
-| **gtlv** | 极验 V3 滑块完整求解（推荐） | [PyPI](https://pypi.org/project/gtlv/) |
-| **ddddocr** | 通用滑块缺口识别 | [PyPI](https://pypi.org/project/ddddocr/) / [Gitee](https://gitee.com/bctos_cn/ddddocr) |
-| **wulu-geetest-bypass** | 极验 V4 多类型验证码（连线/滑块/五子棋等） | [GitHub](https://github.com/wulu007/geetest-bypass) / [PyPI](https://pypi.org/project/wulu-geetest-bypass/) |
+| 项目 | 支持的验证码类型 | 核心技术 | 来源 |
+|---|---|---|---|
+| **gtlv** | 文字点选(fullpage/word) + 滑块，自动判型 | YOLO 检测 + Siamese 特征匹配 + Rust 核心 | [GitHub](https://github.com/cca2878/gtlv-py) / [PyPI](https://pypi.org/project/gtlv/) |
+| **ddddocr** | 通用 OCR + 滑块缺口识别 | ONNX 模型 | [PyPI](https://pypi.org/project/ddddocr/) |
+| **wulu-geetest-bypass** | V4 连线/滑块/五子棋/图标点选等 7 种 | 多求解器 + 轨迹模拟 | [GitHub](https://github.com/wulu007/geetest-bypass) / [PyPI](https://pypi.org/project/wulu-geetest-bypass/) |
+| **自建 ONNX** | 九宫格点选 | ResNet18 特征相似度 | 本项目 |
+
+---
+
+## 📊 验证码类型对照表
+
+| 类型名 | 别名 | 版本 | 实现方式 | 准确率 |
+|---|---|---|---|---|
+| 九宫格 | nine / 3x3 图标 | V3 | ResNet18 特征匹配 | 高 |
+| 文字点选 | click / fullpage / word | V3 | gtlv (YOLO + 特征匹配) | 高 |
+| 滑块 | slide / 拼图 | V3 | gtlv (乱序还原 + 缺口识别) | 高 |
+| 自动判型 | auto / gtlv | V3 | gtlv 自动识别 | - |
+| 连线 | match / multilink | V4 | wulu-geetest-bypass | 高 |
 
 ---
 
 ## 🔧 常见问题
 
-### Q1: 滑块验证准确率不高怎么办？
-A: 推荐安装 `gtlv` 库，它使用 Rust 核心实现了完整的滑块求解（乱序背景还原 + 缺口定位 + 轨迹生成 + w 参数加密），准确率远高于简化版的 ddddocr 模式。
+### Q1: fullpage 和 word 有什么区别？
+A: 本质上是同一种类型——**文字点选验证码**。不同场景叫法不同：
+- `fullpage`：表示整页/全屏点选（大图模式）
+- `word`：表示文字点选（按文字提示点击）
+- `click`：极验官方类型名
+- 本项目中 `/click`、`/fullpage`、`/word` 三个接口功能完全相同，都是调用 gtlv 的点选求解器。
 
-```bash
-pip install gtlv
-```
+### Q2: 滑块验证准确率不高怎么办？
+A: 推荐安装 `gtlv` 库（requirements.txt 已包含），它使用 Rust 核心实现了完整的滑块求解（乱序背景还原 + 缺口定位 + 轨迹生成 + w 参数加密），准确率远高于简化版的 ddddocr 模式。
 
-### Q2: 连线(multilink)验证需要 gt+challenge 吗？
+### Q3: 连线(multilink)验证需要 gt+challenge 吗？
 A: 不需要。连线验证码是极验 V4 的类型，使用 `captcha_id` 参数。极验 V3 使用 `gt+challenge`，V4 使用 `captcha_id`，两者不一样。
 
-### Q3: 米游社用的是 V3 还是 V4？
-A: 米游社（MYS）主要使用极验 V3 的九宫格点击验证码。滑块验证码在 V3 中也存在。连线(match)验证码主要出现在 V4 站点。
+### Q4: 米游社用的是 V3 还是 V4？
+A: 米游社（MYS）主要使用极验 V3 的九宫格点击验证码。滑块和文字点选在 V3 中也存在。连线(match)验证码主要出现在 V4 站点。
 
-### Q4: 如何确定验证码类型？
+### Q5: 如何确定验证码类型？
 A: 可以根据网站使用的 JS 文件判断：
 - V3: 加载 `gt.js` 或 `geetest.xxx.js`，使用 `initGeetest`
 - V4: 加载 `gt4.js`，使用 `initGeetest4`
+
+如果不确定 V3 是点选还是滑块，直接用 `/auto` 接口自动判型。
+
+### Q6: gtlv 支持九宫格(nine)吗？
+A: gtlv 的点选求解器是针对**文字点选**（fullpage/word）的，不支持九宫格。九宫格使用本项目自带的 ResNet18 ONNX 模型。
 
 ---
 
