@@ -11,6 +11,7 @@ import json
 import execjs
 import random
 import asyncio
+import traceback
 
 app = Flask(__name__)
 
@@ -29,16 +30,19 @@ session = ort.InferenceSession(model_path)
 input_name = session.get_inputs()[0].name
 print("加载九宫格模型，耗时:", time.time() - start)
 
-# 尝试加载 ddddocr 用于滑块验证码
-slide_det = None
+# 尝试加载 playwright 用于 V6 滑块（浏览器方案，主方案）
+playwright_available = False
 try:
-    import ddddocr
-    slide_det = ddddocr.DdddOcr(det=False, ocr=False)
-    print("ddddocr 滑块识别模块加载成功")
-except ImportError:
-    print("警告: 未安装 ddddocr，滑块验证码功能将不可用。请执行: pip install ddddocr")
+    from playwright_slide import is_playwright_available, solve_slide_with_playwright
+    playwright_available = is_playwright_available()
+    if playwright_available:
+        print("Playwright 滑块模块加载成功（浏览器方案，兜底用）")
+    else:
+        print("提示: Playwright 不可用，如需使用浏览器方案请安装: pip install playwright && playwright install chromium")
+except ImportError as e:
+    print(f"提示: playwright_slide 模块未加载: {e}")
 except Exception as e:
-    print(f"ddddocr 加载失败: {e}")
+    print(f"Playwright 模块加载失败: {e}")
 
 # 尝试加载 gtlv 用于极验 V3 点选(文字点选/fullpage/word) + 滑块验证
 # gtlv 支持自动判断验证码类型（click 或 slide）
@@ -47,6 +51,8 @@ gtlv_client = None
 try:
     # pyrefly: ignore[missing-import]
     from gtlv import Client
+    # pyrefly: ignore[missing-import]
+    from gtlv._http import HttpClient as GtlvHttpClient
     gtlv_available = True
     print("gtlv 模块加载成功 (支持 click 文字点选 + slide 滑块，自动判型)")
 except ImportError:
@@ -70,7 +76,6 @@ except Exception as e:
     print(f"wulu-geetest-bypass 加载失败: {e}")
 
 badtime = 0
-slide_badtime = 0
 
 
 def convert_png_to_jpg(png_bytes: bytes) -> bytes:
@@ -341,29 +346,309 @@ def do_verify(codes, pic, gt, challenge, c, s):
 # gtlv 通用 V3 求解 (click 文字点选/fullpage + slide 滑块，自动判型)
 # ============================================================
 
-def gtlv_solve(gt, challenge, max_attempts=3):
-    """使用 gtlv 库进行极验 V3 验证（自动判断类型：click 或 slide）
-    
-    gtlv 支持:
-      - click: 文字点选 (fullpage/word/icon)
-      - slide: 滑块拼图
-    自动识别验证码类型，无需手动指定。
-    
-    返回: (validate, captcha_type) 元组
+# 已知的 GeeTest V3 接口阶段映射（用于日志）
+_GEESTEST_STAGES = {
+    "/get.php": {
+        "has_gt_only": "get_cs",          # api.geetest.com/get.php  取 c/s
+        "has_type_click": "get_click_img", # geevisit/get.php?type=click  取点选图
+        "has_type_slide": "get_slide_params", # geevisit/get.php?type=slide  取滑块参数
+    },
+    "/ajax.php": {
+        "no_w": "get_type",               # geevisit/ajax.php (无w)   取类型
+        "has_w": "verify",                # geevisit/ajax.php (有w)   提交验证
+    },
+    "/refresh.php": "refresh_click",      # geevisit/refresh.php     点选换图
+}
+
+
+def _classify_stage(url, params):
+    """根据 URL 和参数判断 GeeTest 请求阶段，用于日志。"""
+    from urllib.parse import urlparse
+    path = urlparse(url).path
+    params = params or {}
+
+    if path == "/refresh.php":
+        return "refresh_click"
+    if path == "/get.php":
+        if "type" in params:
+            t = params["type"]
+            if t == "click":
+                return "get_click_image"
+            if t == "slide":
+                return "get_slide_params"
+        if "api.geetest.com" in url:
+            return "get_cs"
+        return "get_unknown"
+    if path == "/ajax.php":
+        if "w" in params:
+            return "verify"
+        return "get_type"
+    return path.lstrip("/") or "unknown"
+
+
+class GtlvJsonpCompatClient:
+    """GeeTest JSONP 兼容 + 诊断日志 HTTP 客户端。
+
+    功能：
+    1. 将 GeeTest 顶层字段的 JSONP 响应包装为 gtlv 期望的 {"data": ...} 结构
+    2. 按阶段记录请求摘要（URL、响应状态、关键错误字段）
+    3. 检测错误响应并提前记录，避免 gtlv 报出含义不明的字段错误
+    4. 不记录 Cookie / Authorization 等敏感头
     """
-    async def _solve():
-        async with Client(max_attempts=max_attempts) as client:
-            result = await client.solve(gt, challenge)
-            validate = result.validate if hasattr(result, 'validate') else ""
-            captcha_type = result.captcha_type if hasattr(result, 'captcha_type') else "unknown"
-            return validate, captcha_type
-    
+
+    def __init__(self):
+        self.http = GtlvHttpClient()
+        self.last_stage = None
+        self.last_error_info = None  # (stage, result, message, payload_keys)
+
+    async def get(self, url, params=None):
+        stage = _classify_stage(url, params)
+        self.last_stage = stage
+
+        response = await self.http.get(url, params=params)
+        body = response.text.strip()
+
+        # 尝试解析 JSONP 载荷
+        start = body.find('(')
+        end = body.rfind(')')
+        if start < 0 or end <= start:
+            print(f"[gtlv:{stage}] 非 JSONP 响应，长度={len(body)}", flush=True)
+            return response
+
+        try:
+            payload = json.loads(body[start + 1:end])
+        except (json.JSONDecodeError, TypeError):
+            print(f"[gtlv:{stage}] JSONP 解析失败，前80字={body[:80]!r}", flush=True)
+            return response
+
+        if not isinstance(payload, dict):
+            return response
+
+        # --- 错误检测（在包装之前）---
+        result_val = payload.get("result", "")
+        message_val = payload.get("message", "")
+        payload_keys = sorted(payload.keys())
+
+        is_error_response = False
+        error_reason = ""
+
+        # 明确的失败标记
+        if result_val and result_val not in ("success", "ok", "0"):
+            is_error_response = True
+            error_reason = f"result={result_val!r}"
+        if message_val and message_val not in ("success", "ok", ""):
+            is_error_response = True
+            error_reason = (error_reason + ", " if error_reason else "") + f"message={message_val!r}"
+
+        # 已知字段缺失（极有可能是错误响应）
+        if stage in ("get_slide_params", "get_click_image"):
+            if "pic" not in payload and "bg" not in payload and "fullbg" not in payload:
+                # 没有图片相关字段，大概率是错误
+                if not is_error_response:
+                    is_error_response = True
+                    error_reason = f"missing image fields, keys={payload_keys}"
+
+        if is_error_response:
+            self.last_error_info = (stage, result_val, message_val, payload_keys)
+            print(
+                f"[gtlv:{stage}] ⚠ GeeTest 返回错误: {error_reason} "
+                f"(keys={payload_keys})",
+                flush=True,
+            )
+
+        # --- JSONP data 包装兼容 ---
+        if "data" not in payload:
+            wrapped = {"data": payload}
+            new_body = (
+                body[:start + 1]
+                + json.dumps(wrapped, separators=(",", ":"))
+                + body[end:]
+            )
+            response.content = new_body.encode("utf-8")
+            action = "包装为data" if not is_error_response else "包装为data(错误响应)"
+            print(f"[gtlv兼容] 阶段 {stage}: 顶层 JSONP → {action}", flush=True)
+
+        return response
+
+    async def aclose(self):
+        await self.http.aclose()
+
+
+def probe_captcha_type(gt, challenge, timeout=8):
+    """查询 challenge 的真实验证码类型（不消耗 challenge）。
+
+    注意：gettype.php 返回的是控件默认类型（这个 gt 恒为 fullpage），
+    真实类型要看 ajax.php 的 result 字段（slide / click / ...）。
+    失败返回 None。
+    """
     try:
-        validate, captcha_type = asyncio.run(_solve())
-        return validate, captcha_type
+        r = requests.get(
+            "https://api.geevisit.com/ajax.php",
+            params={
+                "gt": gt,
+                "challenge": challenge,
+                "lang": "zh-cn",
+                "callback": "geetest_%d" % int(time.time() * 1000),
+            },
+            headers={"User-Agent": sessionGet.headers.get("User-Agent", "")},
+            timeout=timeout,
+        )
+        text = r.text.strip()
+        m = re.match(r"^[^(]+\((.*)\)$", text, re.S)
+        if m:
+            text = m.group(1)
+        data = json.loads(text)
+        return (data.get("data") or {}).get("result")
     except Exception as e:
-        print(f"gtlv 求解失败: {e}")
-        return "", str(e)
+        print(f"[probe] 类型探测失败: {e}", flush=True)
+        return None
+
+
+def gtlv_solve(gt, challenge, max_attempts=2):
+    """使用 gtlv 进行极验 V3 验证（自动判断类型：click 或 slide）。
+
+    参数:
+        gt: 极验 gt
+        challenge: 极验 challenge
+        max_attempts: 最大尝试次数。注意：
+                      - 点选(click): 重试有效（通过 refresh.php 换图）
+                      - 滑块(slide): 验证失败后 challenge 被消耗，重试无效
+                      建议: 已知是点选用 3，已知是滑块用 1，自动判型用 1
+                      （自动判型用 1 可避免滑块失败后的迷惑性错误）
+        known_type: 可选，已知的验证码类型（'click'/'slide'/None）。
+                    用于更准确的错误归因和重试建议。
+
+    返回: dict，包含：
+        validate: 成功时为 validate 字符串，失败时为空串
+        captcha_type: "click" / "slide" / "unknown"
+        stage: 失败时停在哪个阶段（成功时为 "verify"）
+        error: 错误信息（成功时为空串）
+        challenge_expired: bool，是否因 challenge 已消耗而失败
+        retry_hint: 建议的下一步操作描述
+    """
+    result_info = {
+        "validate": "",
+        "captcha_type": "unknown",
+        "stage": "init",
+        "error": "",
+        "challenge_expired": False,
+        "retry_hint": "",
+        "challenge": challenge,
+    }
+
+    async def _solve():
+        compat = GtlvJsonpCompatClient()
+        async with Client(http_client=compat, max_attempts=max_attempts) as client:
+            result = await client.solve(gt, challenge)
+            return result
+
+    try:
+        result = asyncio.run(_solve())
+        result_info["validate"] = result.validate if hasattr(result, "validate") else ""
+        result_info["captcha_type"] = (
+            result.captcha_type if hasattr(result, "captcha_type") else "unknown"
+        )
+        result_info["stage"] = "verify"
+        print(
+            f"[gtlv] ✅ 验证成功: type={result_info['captcha_type']}, "
+            f"validate_len={len(result_info['validate'])}",
+            flush=True,
+        )
+        return result_info
+
+    except Exception as e:
+        exc_name = type(e).__name__
+        exc_msg = str(e)
+
+        # 获取最后阶段信息（如果有的话）
+        # 注意：因为 asyncio.run 后 compat 对象已销毁，我们无法直接拿到 last_stage
+        # 但日志已经在请求过程中打印了
+        result_info["error"] = f"{exc_name}: {exc_msg}"
+
+        # 分类错误
+        # pyrefly: ignore[missing-import]
+        from gtlv.exceptions import (
+            ProtocolError,
+            VerificationError,
+            UnsolvableImageError,
+            UnsupportedCaptchaTypeError,
+        )
+
+        if isinstance(e, VerificationError):
+            result_info["stage"] = "verify"
+            result_info["error"] = (
+                f"VerificationError: result={getattr(e, 'result', '?')!r}, "
+                f"message={getattr(e, 'message', '?')!r}"
+            )
+            # 验证失败 → challenge 已消耗，不能再用同一 challenge 重试
+            result_info["challenge_expired"] = True
+            result_info["retry_hint"] = "验证答案错误，请重新获取 challenge 后重试"
+            print(
+                f"[gtlv] ❌ 验证失败: result={getattr(e, 'result', '?')!r}, "
+                f"message={getattr(e, 'message', '?')!r} → challenge 已消耗",
+                flush=True,
+            )
+
+        elif isinstance(e, ProtocolError):
+            # 协议错误：可能是 JSONP 结构问题、字段缺失、challenge 过期等
+            msg_lower = exc_msg.lower()
+            if "c" in msg_lower and "byte" in msg_lower:
+                # "field 'c' is not a byte array"
+                # → 典型场景：滑块验证失败后重试，challenge 已被消耗
+                #   （极验在 verify 失败后会标记 challenge 为已使用，
+                #    再次调 /get.php?type=slide 返回错误对象，无 c 字段）
+                result_info["stage"] = "verify (retry failed: c missing)"
+                result_info["captcha_type"] = "slide"
+                result_info["challenge_expired"] = True
+                result_info["error"] = (
+                    "VerificationFailedThenConsumed: "
+                    "滑块验证答案错误，重试时 challenge 已被极验标记为已使用，"
+                    "无法获取新的滑块参数。"
+                )
+                result_info["retry_hint"] = (
+                    "滑块验证失败后 challenge 会被消耗，不能重试。"
+                    "请重新获取 challenge 后再试。"
+                )
+                print(
+                    "[gtlv] ❌ 滑块验证失败 → challenge 已消耗 → 重试时 c 字段缺失",
+                    flush=True,
+                )
+                print(
+                    "       原因: 第 1 次 verify 返回 fail（答案错误），"
+                    "第 2 次 get_slide_params 返回错误对象（challenge 已用）",
+                    flush=True,
+                )
+            elif "data object" in msg_lower or "jsonp" in msg_lower:
+                result_info["stage"] = "jsonp_parse"
+                result_info["retry_hint"] = "JSONP 响应解析失败，请检查网络或 gt/challenge"
+                print(f"[gtlv] ❌ JSONP 解析错误: {exc_msg}", flush=True)
+            else:
+                result_info["stage"] = "protocol"
+                result_info["retry_hint"] = "协议错误，请检查 gt/challenge 是否有效"
+                print(f"[gtlv] ❌ 协议错误: {exc_msg}", flush=True)
+
+        elif isinstance(e, UnsolvableImageError):
+            result_info["stage"] = "solve_image"
+            result_info["retry_hint"] = "图片无法识别，可能是新类型或干扰过强，请重试"
+            print(f"[gtlv] ❌ 图片求解失败: {exc_msg}", flush=True)
+
+        elif isinstance(e, UnsupportedCaptchaTypeError):
+            result_info["stage"] = "get_type"
+            captcha_type = getattr(e, "captcha_type", "?")
+            result_info["captcha_type"] = str(captcha_type)
+            result_info["retry_hint"] = (
+                f"不支持的验证码类型 {captcha_type!r}。"
+                f"gtlv 仅支持 click 和 slide 两种 V3 类型。"
+            )
+            print(f"[gtlv] ❌ 不支持的验证码类型: {captcha_type!r}", flush=True)
+
+        else:
+            result_info["stage"] = "unknown"
+            result_info["retry_hint"] = "未知错误，请查看日志"
+            print(f"[gtlv] ❌ 未知错误: {exc_name}: {exc_msg}", flush=True)
+            traceback.print_exc()
+
+        return result_info
 
 
 @app.route('/click', methods=['GET'])
@@ -382,6 +667,10 @@ def click():
     返回:
         validate: 验证通过后的 validate 字符串
         captcha_type: 验证码类型 (click/slide)
+        stage: 失败时停在哪个阶段
+        error: 错误信息
+        challenge_expired: challenge 是否已消耗
+        retry_hint: 重试建议
     """
     gt = request.args.get('gt')
     challenge = request.args.get('challenge')
@@ -396,13 +685,18 @@ def click():
             "note": "文字点选(fullpage/word)验证码基于 gtlv，使用 YOLO 检测 + 特征匹配"
         }), 500
     
-    validate, captcha_type = gtlv_solve(gt, challenge, max_attempts=3)
+    # 点选有 refresh.php，可以重试（max_attempts=3 有 2 次换图机会）
+    result = gtlv_solve(gt, challenge, max_attempts=3)
     
     res = {
         "gt": gt,
         "challenge": challenge,
-        "validate": validate,
-        "captcha_type": captcha_type
+        "validate": result["validate"],
+        "captcha_type": result["captcha_type"],
+        "stage": result["stage"],
+        "error": result["error"],
+        "challenge_expired": result["challenge_expired"],
+        "retry_hint": result["retry_hint"],
     }
     
     return jsonify({"msg": "", "data": res})
@@ -423,6 +717,10 @@ def auto_solve():
     返回:
         validate: 验证通过后的 validate 字符串
         captcha_type: 自动识别的验证码类型 (click/slide)
+        stage: 失败时停在哪个阶段
+        error: 错误信息
+        challenge_expired: challenge 是否已消耗（滑块失败后为 True）
+        retry_hint: 重试建议
     """
     gt = request.args.get('gt')
     challenge = request.args.get('challenge')
@@ -430,19 +728,86 @@ def auto_solve():
     if not gt or not challenge:
         return jsonify({"error": "gt 和 challenge 参数不能为空"}), 400
     
-    if not gtlv_available:
+    if not gtlv_available and not playwright_available:
         return jsonify({
-            "error": "gtlv 模块未安装",
-            "hint": "请执行: pip install gtlv"
+            "error": "gtlv / playwright 均未安装",
+            "hint": "pip install gtlv  或  pip install playwright"
         }), 500
     
-    validate, captcha_type = gtlv_solve(gt, challenge, max_attempts=3)
+    # 先做非破坏性类型探测（ajax.php get_type 不消耗 challenge）。
+    # 滑块必须直接走浏览器方案：gtlv(V3) 处理这个 V6 滑块必然失败且会消耗 challenge。
+    captcha_type = probe_captcha_type(gt, challenge)
+    print(f"[auto] 类型探测: {captcha_type}", flush=True)
+
+    if captcha_type == "slide" and playwright_available:
+        print("[auto] 滑块 → Playwright 浏览器方案", flush=True)
+        pw_result = solve_slide_with_playwright(gt, challenge, headless=True)
+        if pw_result["success"] and pw_result["validate"]:
+            return jsonify({"msg": "", "data": {
+                "gt": gt,
+                "challenge": pw_result.get("challenge") or challenge,
+                "validate": pw_result["validate"],
+                "seccode": pw_result.get("seccode", ""),
+                "captcha_type": "slide",
+                "stage": "verify",
+                "error": "",
+                "challenge_expired": False,
+                "retry_hint": "",
+                "solver": "playwright",
+                "distance": pw_result.get("distance", 0),
+            }})
+        pw_err = str(pw_result.get("error") or "")
+        if (("old challenge" in pw_err) or ("error_02" in pw_err)
+                or pw_result.get("stage") in ("verify_failed", "wait_result", "timeout")):
+            return jsonify({"msg": "", "data": {
+                "gt": gt,
+                "challenge": pw_result.get("challenge") or challenge,
+                "validate": "",
+                "captcha_type": "slide",
+                "stage": pw_result.get("stage"),
+                "error": pw_result.get("error"),
+                "challenge_expired": True,
+                "retry_hint": "浏览器方案验证未通过，challenge 已消耗，请重新获取 challenge 后重试",
+                "solver": "playwright",
+                "distance": pw_result.get("distance", 0),
+            }})
+
+    # 自动判型用 max_attempts=1：
+    # - 如果是滑块：失败就是失败，重试会因 challenge 消耗而报出迷惑性错误
+    # - 如果是点选：1 次也够大部分场景，想要重试请用 /click 接口（max_attempts=3）
+    if gtlv_available:
+        result = gtlv_solve(gt, challenge, max_attempts=1)
+    else:
+        result = {
+            "validate": "", "captcha_type": "unknown", "stage": "init",
+            "error": "gtlv 未安装", "challenge_expired": False,
+            "retry_hint": "", "challenge": challenge,
+        }
+    
+    # gtlv 失败且探测不出类型时，再兜底一次浏览器方案。
+    # 探测为 slide 时不再兜底：Playwright 已经在前面优先试过，且 gtlv 跑完可能已消耗 challenge
+    if (not result["validate"] and playwright_available
+            and captcha_type is None):
+        print("[auto] gtlv 失败，尝试 Playwright 浏览器方案", flush=True)
+        pw_result = solve_slide_with_playwright(gt, challenge, headless=True)
+        if pw_result["success"] and pw_result["validate"]:
+            result["validate"] = pw_result["validate"]
+            result["captcha_type"] = "slide (playwright fallback)"
+            result["stage"] = "verify"
+            result["error"] = ""
+            result["challenge_expired"] = False
+            result["retry_hint"] = ""
+            result["challenge"] = pw_result.get("challenge", challenge)
     
     res = {
         "gt": gt,
-        "challenge": challenge,
-        "validate": validate,
-        "captcha_type": captcha_type
+        "challenge": result.get("challenge") or challenge,
+        "validate": result["validate"],
+        "captcha_type": result["captcha_type"],
+        "stage": result["stage"],
+        "error": result["error"],
+        "challenge_expired": result["challenge_expired"],
+        "retry_hint": result["retry_hint"],
     }
     
     return jsonify({"msg": "", "data": res})
@@ -462,310 +827,87 @@ def slide():
     
     返回:
         validate: 验证通过后的 validate 字符串
+        captcha_type: 验证码类型
+        stage: 失败时停在哪个阶段
+        error: 错误信息
+        challenge_expired: challenge 是否已消耗
+        retry_hint: 重试建议
     """
-    global slide_badtime
     gt = request.args.get('gt')
     challenge = request.args.get('challenge')
     
     if not gt or not challenge:
         return jsonify({"error": "gt 和 challenge 参数不能为空"}), 400
     
-    slide_badtime = 0
-    validate = ""
-    
-    # 优先使用 gtlv；若当前挑战响应不兼容或识别失败，再回退到 ddddocr。
+    # 顺序很重要：这个 gt 是极验 V6 滑块，gtlv(V3) 验证失败会把 challenge 消耗掉，
+    # 之后的浏览器方案必然报 old challenge。所以滑块优先走 Playwright。
+    pw_result = None
+    pw_consumed = False
+    if playwright_available:
+        print("[slide] 优先使用 Playwright 浏览器方案", flush=True)
+        pw_result = solve_slide_with_playwright(gt, challenge, headless=True)
+        if pw_result["success"] and pw_result["validate"]:
+            return jsonify({"msg": "", "data": {
+                "gt": gt,
+                "challenge": pw_result.get("challenge") or challenge,
+                "validate": pw_result["validate"],
+                "seccode": pw_result.get("seccode", ""),
+                "captcha_type": "slide",
+                "stage": "verify",
+                "error": "",
+                "challenge_expired": False,
+                "retry_hint": "",
+                "solver": "playwright",
+                "distance": pw_result.get("distance", 0),
+            }})
+        # 已经提交过验证、或极验明确判定 challenge 失效 → 再跑 gtlv 没有意义
+        # （gtlv 还会再打一次接口，返回更迷惑的「c 字段缺失」）
+        err_text = str(pw_result.get("error") or "")
+        challenge_invalid = ("old challenge" in err_text) or ("error_02" in err_text)
+        pw_consumed = challenge_invalid or pw_result.get("stage") in (
+            "verify_failed", "wait_result", "timeout")
+        print(f"[slide] Playwright 失败: stage={pw_result.get('stage')}, "
+              f"error={pw_result.get('error')}", flush=True)
+
+    if pw_consumed:
+        return jsonify({"msg": "", "data": {
+            "gt": gt,
+            "challenge": pw_result.get("challenge") or challenge,
+            "validate": "",
+            "captcha_type": "slide",
+            "stage": pw_result.get("stage"),
+            "error": pw_result.get("error"),
+            "challenge_expired": True,
+            "retry_hint": "浏览器方案验证未通过，challenge 已消耗，请重新获取 challenge 后重试",
+            "solver": "playwright",
+            "distance": pw_result.get("distance", 0),
+        }})
+
+    # 优先使用 gtlv（准确率高）
+    # 滑块用 max_attempts=1：因为验证失败后 challenge 会被消耗，重试无效
     if gtlv_available:
-        validate = slide_with_gtlv(gt, challenge)
-        if not validate and slide_det is not None:
-            print("gtlv 未能处理当前滑块，回退到 ddddocr 模式")
-            validate = slide_with_ddddocr(gt, challenge)
-    elif slide_det is not None:
-        validate = slide_with_ddddocr(gt, challenge)
-    else:
-        return jsonify({
-            "error": "滑块验证模块未安装，请安装 ddddocr 或 gtlv",
-            "hint": "pip install ddddocr  # 基础滑块识别"
-        }), 500
-    
-    # 构造响应数据
-    res = {
-        "gt": gt,
-        "challenge": challenge,
-        "validate": validate
-    }
-    
-    response_data = {
-        "msg": "",
-        "data": res
-    }
-    
-    return jsonify(response_data)
+        result = gtlv_solve(gt, challenge, max_attempts=1)
+        
+        # 如果 gtlv 返回的类型不是 slide，说明不是滑块验证码
+        if result["captcha_type"] != "slide" and result["validate"]:
+            print(f"[slide] 注意: gtlv 检测到的类型是 {result['captcha_type']}，不是 slide")
 
-
-def slide_with_gtlv(gt, challenge):
-    """使用 gtlv 库进行滑块验证（推荐，准确率高）
-    
-    gtlv 是极验 V3 点选与滑动验证码的 Python 本地求解库
-    GitHub: https://github.com/
-    PyPI: https://pypi.org/project/gtlv/
-    """
-    global slide_badtime
-    
-    async def _solve():
-        client = Client()
-        try:
-            result = await client.solve(gt, challenge)
-            return result.validate if hasattr(result, 'validate') else ""
-        except Exception as e:
-            print(f"gtlv 验证失败: {e}")
-            return ""
-    
-    max_retry = 3
-    for i in range(max_retry):
-        try:
-            validate = asyncio.run(_solve())
-            if validate:
-                print(f"滑块验证成功 (gtlv 模式)，第 {i+1} 次尝试")
-                return validate
-        except Exception as e:
-            print(f"gtlv 验证异常，第 {i+1} 次尝试: {e}")
-        slide_badtime += 1
-        time.sleep(random.randint(1, 2))
-    
-    print(f"滑块验证失败，已尝试 {max_retry} 次")
-    return ""
-
-
-def slide_with_ddddocr(gt, challenge):
-    """使用 ddddocr + 自定义轨迹进行滑块验证
-    
-    使用 ddddocr 进行缺口识别，配合自定义轨迹生成
-    """
-    global slide_badtime
-    
-    try:
-        # 获取滑块验证码数据
-        ts = int(time.time() * 1000)
-        url = f"https://api.geetest.com/get.php?gt={gt}&challenge={challenge}&lang=zh-cn&pt=0&client_type=web&callback=geetest_{ts}"
-        res = sessionGet.get(url)
-        match = re.search(r'geetest_\d+\((.*)\)', res.text, re.DOTALL)
-        data = json.loads(match.group(1))
-        print("滑块初始化:", json.dumps(data, indent=2, ensure_ascii=False))
-        
-        # 获取滑块验证码图片
-        ts = int(time.time() * 1000)
-        url = f"https://api.geevisit.com/ajax.php?gt={gt}&challenge={challenge}&lang=zh-cn&pt=0&client_type=web&callback=geetest_{ts}"
-        res = sessionGet.get(url)
-        match = re.search(r'geetest_\d+\((.*)\)', res.text, re.DOTALL)
-        data = json.loads(match.group(1))
-        print("滑块数据:", json.dumps(data, indent=2, ensure_ascii=False))
-        
-        # 获取下一张验证码
-        ts = int(time.time() * 1000)
-        url = f"https://api.geevisit.com/get.php?is_next=true&type=slide&gt={gt}&challenge={challenge}&lang=zh-cn&https=false&protocol=https://&offline=false&product=embed&api_server=api.geetest.com&isPC=true&autoReset=true&width=100%25&callback=geetest_{ts}"
-        res = sessionGet.get(url)
-        match = re.search(r'geetest_\d+\((.*)\)', res.text, re.DOTALL)
-        data = json.loads(match.group(1))
-        print("滑块图片数据:", json.dumps(data, indent=2, ensure_ascii=False))
-        
-        if "data" not in data:
-            print("获取滑块图片数据失败")
-            return ""
-        
-        pic_data = data["data"]
-        c = pic_data.get('c', [])
-        s = pic_data.get('s', '')
-        
-        # 背景图和滑块图
-        bg_url = 'https://static.geetest.com' + pic_data.get('bg', '')
-        slice_url = 'https://static.geetest.com' + pic_data.get('slice', '')
-        
-        print(f"背景图: {bg_url}")
-        print(f"滑块图: {slice_url}")
-        
-        # 下载图片
-        bg_res = sessionGet.get(bg_url)
-        slice_res = sessionGet.get(slice_url)
-        
-        # 使用 ddddocr 识别缺口位置
-        result = slide_det.slide_match(slice_res.content, bg_res.content, simple_target=True)
-        print(f"ddddocr 识别结果: {result}")
-        
-        # result 格式: [x, y] 或 {"target_y": y, "target": x}
-        if isinstance(result, dict):
-            distance = result.get('target', 0)
-        elif isinstance(result, list) and len(result) >= 1:
-            distance = result[0]
-        else:
-            distance = 0
-        
-        print(f"缺口距离: {distance}px")
-        
-        # 调整距离（极验滑块图有偏移）
-        # 背景图通常是 260x160 或类似尺寸，需要根据实际情况调整
-        distance = int(distance * 1.0)  # 缩放系数可能需要调整
-        
-        # 使用 gtlv 风格的验证
-        validate = do_slide_verify(distance, bg_url, slice_url, gt, challenge, c, s)
-        return validate
-        
-    except Exception as e:
-        print(f"滑块验证异常: {e}")
-        import traceback
-        traceback.print_exc()
-        return ""
-
-
-def do_slide_verify(distance, bg_url, slice_url, gt, challenge, c, s):
-    """执行滑块验证提交"""
-    global slide_badtime
-    
-    try:
-        # 生成滑块轨迹数据
-        tracks = generate_slide_track(distance)
-        passtime = tracks[-1][2]
-        
-        print(f"滑动距离: {distance}, 轨迹点数: {len(tracks)}, 耗时: {passtime}ms")
-        
-        # 使用 slide_w.js 生成辅助数据
-        js_path = os.path.join(current_dir, 'slide_w.js')
-        with open(js_path, 'r', encoding='utf-8') as f:
-            js_content = f.read()
-        
-        track_data = execjs.compile(js_content).call(
-            'get_slide_w_simple',
-            distance, gt, challenge
-        )
-        track_info = json.loads(track_data)
-        
-        # 注意：极验 V3 滑块的 w 参数生成较为复杂
-        # 这里使用简化版本，实际使用建议安装 gtlv 库获得更高准确率
-        # 构造 userresponse
-        userresponse = f"{distance}_{passtime}"
-        
-        # 提交验证
-        time.sleep(1.5)
-        ts = int(time.time() * 1000)
-        
-        # 构造 w 参数（简化版，可能需要根据实际情况调整）
-        # 实际的 w 参数需要 AES + RSA 加密
-        # 这里使用 base64 编码的 JSON 数据作为示例
-        import base64
-        
-        ep_data = {
-            "v": "6.0.9",
-            "me": "0",
-            "lp": "false",
-            "la": "false",
-            "mm": "false",
-            "fi": "false",
-            "mu": "false",
-            "co": "false",
-            "cy": "false",
-            "sc": "false",
-            "sd": "false",
-            "se": "false",
-            "si": "false",
-            "su": "false",
-            "ec": "0",
-            "ts": int(time.time() * 1000),
-            "sim": "0",
-            "vid": "",
-            "ct": int(time.time() * 1000)
+        res = {
+            "gt": gt,
+            "challenge": challenge,
+            "validate": result["validate"],
+            "captcha_type": result["captcha_type"],
+            "stage": result["stage"],
+            "error": result["error"],
+            "challenge_expired": result["challenge_expired"],
+            "retry_hint": result["retry_hint"],
         }
-        
-        w_data = {
-            "userresponse": userresponse,
-            "pt": 1,
-            "lang": "zh-cn",
-            "imgload": random.randint(100, 500),
-            "passtime": passtime,
-            "a": json.dumps(tracks),
-            "ep": json.dumps(ep_data),
-            "tm": int(time.time() * 1000)
-        }
-        
-        w = base64.b64encode(json.dumps(w_data).encode()).decode()
-        
-        print(f"提交验证，w 参数长度: {len(w)}")
-        
-        url = f"https://api.geevisit.com/ajax.php?gt={gt}&challenge={challenge}&lang=zh-cn&pt=0&client_type=web&w={w}&callback=geetest_{ts}"
-        res = sessionGet.get(url)
-        match = re.search(r'geetest_\d+\((.*)\)', res.text, re.DOTALL)
-        
-        if match:
-            result_data = json.loads(match.group(1))
-            print("滑块验证返回:", json.dumps(result_data, indent=2, ensure_ascii=False))
-            
-            if result_data.get("data", {}).get("result") != "fail":
-                validate = result_data["data"].get("validate", "")
-                print(f"滑块验证成功! validate: {validate}")
-                return validate
-            else:
-                print("滑块验证失败，结果为 fail")
-                slide_badtime += 1
-                if slide_badtime < 5:
-                    time.sleep(random.randint(1, 2))
-                    return slide_with_ddddocr(gt, challenge)
-                return ""
-        else:
-            print(f"验证响应解析失败: {res.text[:200]}")
-            return ""
-            
-    except Exception as e:
-        print(f"滑块验证提交异常: {e}")
-        import traceback
-        traceback.print_exc()
-        return ""
+        return jsonify({"msg": "", "data": res})
 
-
-def generate_slide_track(distance):
-    """生成滑块移动轨迹
-    
-    模拟人类滑动行为：先加速后减速，末尾有微调
-    """
-    tracks = []
-    x = 0
-    y = 0
-    t = 0
-    
-    # 加速阶段 (前70%距离)
-    mid = int(distance * 0.7)
-    v = 0
-    a1 = 0.15 + random.random() * 0.05
-    
-    while x < mid:
-        t += random.randint(5, 15)
-        v += a1
-        x += v
-        if x > mid:
-            x = mid
-        y += random.randint(-1, 1)
-        y = max(-5, min(5, y))
-        tracks.append([int(x), y, t])
-    
-    # 减速阶段 (后30%距离)
-    a2 = -(0.1 + random.random() * 0.05)
-    while x < distance:
-        t += random.randint(5, 15)
-        v += a2
-        if v < 0.5:
-            v = 0.5
-        x += v
-        if x > distance:
-            x = distance
-        y += random.randint(-1, 1)
-        y = max(-5, min(5, y))
-        tracks.append([int(x), y, t])
-    
-    # 末尾微调（人类滑动的细微抖动）
-    for _ in range(random.randint(3, 8)):
-        t += random.randint(10, 30)
-        adj_x = distance + random.randint(-2, 2)
-        adj_y = y + random.randint(-1, 1)
-        tracks.append([adj_x, adj_y, t])
-    
-    return tracks
+    return jsonify({
+        "error": "滑块验证模块不可用",
+        "hint": "pip install playwright && playwright install chromium",
+    }), 500
 
 
 # ============================================================
@@ -913,8 +1055,9 @@ def health():
             "nine": "available",
             "gtlv (click+slide)": "available" if gtlv_available else "unavailable",
             "click/fullpage/word": "available" if gtlv_available else "unavailable",
-            "slide": "available" if (gtlv_available or slide_det is not None) else "unavailable",
-            "slide_mode": "gtlv" if gtlv_available else ("ddddocr" if slide_det is not None else "none"),
+            "slide": "available" if (playwright_available or gtlv_available) else "unavailable",
+            "slide_mode": ("playwright(V6)" if playwright_available
+                           else ("gtlv" if gtlv_available else "none")),
             "match/multilink (V4)": "available" if wulu_available else "unavailable"
         }
     })
@@ -927,13 +1070,14 @@ if __name__ == '__main__':
     print(f"九宫格(nine): 已启用 (ONNX ResNet18)")
     if gtlv_available:
         print(f"文字点选(click/fullpage/word): 已启用 (gtlv YOLO+特征匹配)")
-        print(f"滑块(slide): 已启用 (gtlv 模式)")
     else:
         print(f"文字点选(click/fullpage/word): 未启用 (请安装 gtlv)")
-        if slide_det is not None:
-            print(f"滑块(slide): 已启用 (ddddocr 模式，建议安装 gtlv 提高准确率)")
-        else:
-            print(f"滑块(slide): 未启用 (请安装 ddddocr 或 gtlv)")
+    if playwright_available:
+        print(f"滑块(slide): 已启用 (playwright V6 浏览器方案)")
+    elif gtlv_available:
+        print(f"滑块(slide): 已启用 (gtlv 模式)")
+    else:
+        print(f"滑块(slide): 未启用 (请安装 playwright)")
     if wulu_available:
         print(f"连线(match/multilink): 已启用 (wulu-geetest-bypass V4)")
     else:

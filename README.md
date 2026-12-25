@@ -20,7 +20,7 @@ GeetestMYS/
 ├── model/
 │   └── resnet18.onnx     # 九宫格点选图片相似度推理的 ResNet-18 神经网络模型
 ├── main.js               # 极验 V3 九宫格 w 参数生成与轨迹模拟核心 JS 逻辑
-├── slide_w.js            # 滑块验证码轨迹生成辅助 JS
+├── playwright_slide.py   # 极验 V6 滑块求解器（Playwright 浏览器方案）
 ├── requirements.txt      # Python 依赖清单
 ├── server.py             # Flask Web 服务入口（支持九宫格/文字点选/滑块/连线）
 └── README.md             # 本说明文档
@@ -38,18 +38,18 @@ GeetestMYS/
 pip install -r requirements.txt
 ```
 
-> **requirements.txt 已包含全部依赖**：Flask、ONNX（九宫格）、gtlv（文字点选+滑块）、ddddocr（备用滑块识别）、wulu-geetest-bypass（V4 连线）。
+> **requirements.txt 已包含核心依赖**：Flask、ONNX（九宫格）、gtlv（文字点选）、playwright（V6 滑块）。V4 连线依赖较重，按需手动安装。
 
 ### 3. 依赖说明
 
 | 依赖 | 用途 | 必选 |
 |---|---|---|
 | Flask + onnxruntime | 九宫格验证码 | ✅ |
-| **gtlv** | 文字点选(fullpage/word) + 滑块，自动判型，Rust 核心，准确率高 | ✅ |
-| ddddocr | 通用滑块缺口识别（备用） | ✅ |
-| wulu-geetest-bypass[all] | 极验 V4 连线(match/multilink)等7种类型 | ✅ |
+| **gtlv** | 文字点选(fullpage/word)，Rust 核心，准确率高 | ✅ |
+| **playwright** | V6 滑块(multilink) 浏览器方案，由浏览器生成 w 参数 | ✅ |
+| wulu-geetest-bypass[all] | 极验 V4 连线(match/multilink)，未安装则相关接口返回提示 | ⬜ 可选 |
 
-> **gtlv 是核心**：同时支持文字点选和滑块两种 V3 验证码，自动判断类型，准确率最高。
+> 滑块还需要浏览器：`playwright install chromium`，或直接复用系统 Chrome（程序会自动探测 Chrome 路径）。
 
 ---
 
@@ -68,8 +68,8 @@ GeetestMYS - 极验验证码服务
 ============================================================
 九宫格(nine): 已启用 (ONNX ResNet18)
 文字点选(click/fullpage/word): 已启用 (gtlv YOLO+特征匹配)
-滑块(slide): 已启用 (gtlv 模式)
-连线(match/multilink): 已启用 (wulu-geetest-bypass V4)
+滑块(slide): 已启用 (playwright V6 浏览器方案)
+连线(match/multilink): 未启用 (请安装 wulu-geetest-bypass[all])
 ============================================================
 API 接口:
   GET /nine?gt=xxx&challenge=xxx        - 九宫格验证码
@@ -182,7 +182,7 @@ http://127.0.0.1:8001/fullpage?gt=f1ef97c0f16f3938cf38a0a86f78bc0f&challenge=5c1
 ### 3.3 自动判型接口（auto/gtlv）
 
 > 不知道是什么类型？用这个接口自动判断！
-> gtlv 会自动识别是文字点选(click)还是滑块(slide)，然后求解。
+> 先通过 `ajax.php` 非破坏性探测真实类型（不消耗 challenge），再分发到对应求解器：滑块走 Playwright，文字点选走 gtlv。
 
 - **请求路径**：`/auto` 或 `/gtlv`
 - **请求方法**：`GET`
@@ -236,16 +236,25 @@ http://127.0.0.1:8001/slide?gt=f1ef97c0f16f3938cf38a0a86f78bc0f&challenge=5c1b69
 {
   "msg": "",
   "data": {
-    "gt": "f1ef97c0f16f3938cf38a0a86f78bc0f",
-    "challenge": "5c1b6973e6a0d0d8291fbc5cb54f15d2",
-    "validate": "xxx..."
+    "gt": "d019a22590a54475b8e30eeb2854aab9",
+    "challenge": "2b935ee5f69d2e53678ef7a02de071a4kv",
+    "validate": "bbfa8dc624ec325c85dc7861b329855e",
+    "seccode": "bbfa8dc624ec325c85dc7861b329855e|jordan",
+    "captcha_type": "slide",
+    "stage": "verify",
+    "error": "",
+    "challenge_expired": false,
+    "solver": "playwright",
+    "distance": 144
   }
 }
 ```
 
 > **说明**：
-> - 优先使用 gtlv 模式（推荐，准确率高）
-> - gtlv 不可用时回退到 ddddocr 模式（缺口识别 + 简化 w 参数）
+> - 使用 Playwright 加载极验官方 JS，由浏览器自己生成 w 参数，无需逆向协议
+> - 缺口位置通过 canvas 像素差直接计算，不依赖 OCR
+> - 单个 challenge 只能验证一次，失败后 `challenge_expired` 为 `true`，需重新获取
+> - 常见失败 `stage`：`captcha_error`（challenge 失效/old challenge）、`no_slider`（非滑块类型）、`verify_failed`（轨迹或缺口偏差）
 
 ---
 
@@ -334,9 +343,9 @@ http://127.0.0.1:8001/verify?type=match&captcha_id=xxx
 
 | 项目 | 支持的验证码类型 | 核心技术 | 来源 |
 |---|---|---|---|
-| **gtlv** | 文字点选(fullpage/word) + 滑块，自动判型 | YOLO 检测 + Siamese 特征匹配 + Rust 核心 | [GitHub](https://github.com/cca2878/gtlv-py) / [PyPI](https://pypi.org/project/gtlv/) |
-| **ddddocr** | 通用 OCR + 滑块缺口识别 | ONNX 模型 | [PyPI](https://pypi.org/project/ddddocr/) |
-| **wulu-geetest-bypass** | V4 连线/滑块/五子棋/图标点选等 7 种 | 多求解器 + 轨迹模拟 | [GitHub](https://github.com/wulu007/geetest-bypass) / [PyPI](https://pypi.org/project/wulu-geetest-bypass/) |
+| **gtlv** | 文字点选(fullpage/word)，自动判型 | YOLO 检测 + Siamese 特征匹配 + Rust 核心 | [GitHub](https://github.com/cca2878/gtlv-py) / [PyPI](https://pypi.org/project/gtlv/) |
+| **Playwright** | V6 滑块(multilink) | 浏览器执行官方 JS + canvas 像素差 | [playwright.dev](https://playwright.dev/python/) |
+| **wulu-geetest-bypass**（可选） | V4 连线/滑块/五子棋/图标点选等 7 种 | 多求解器 + 轨迹模拟 | [GitHub](https://github.com/wulu007/geetest-bypass) / [PyPI](https://pypi.org/project/wulu-geetest-bypass/) |
 | **自建 ONNX** | 九宫格点选 | ResNet18 特征相似度 | 本项目 |
 
 ---
@@ -347,9 +356,9 @@ http://127.0.0.1:8001/verify?type=match&captcha_id=xxx
 |---|---|---|---|---|
 | 九宫格 | nine / 3x3 图标 | V3 | ResNet18 特征匹配 | 高 |
 | 文字点选 | click / fullpage / word | V3 | gtlv (YOLO + 特征匹配) | 高 |
-| 滑块 | slide / 拼图 | V3 | gtlv (乱序还原 + 缺口识别) | 高 |
-| 自动判型 | auto / gtlv | V3 | gtlv 自动识别 | - |
-| 连线 | match / multilink | V4 | wulu-geetest-bypass | 高 |
+| 滑块 | slide / 拼图 | V6 (multilink) | Playwright 浏览器方案 | 高 |
+| 自动判型 | auto / gtlv | V3 / V6 | 探测类型后分发到对应求解器 | - |
+| 连线 | match / multilink | V4 | wulu-geetest-bypass（需手动安装） | - |
 
 ---
 
@@ -362,8 +371,11 @@ A: 本质上是同一种类型——**文字点选验证码**。不同场景叫�
 - `click`：极验官方类型名
 - 本项目中 `/click`、`/fullpage`、`/word` 三个接口功能完全相同，都是调用 gtlv 的点选求解器。
 
-### Q2: 滑块验证准确率不高怎么办？
-A: 推荐安装 `gtlv` 库（requirements.txt 已包含），它使用 Rust 核心实现了完整的滑块求解（乱序背景还原 + 缺口定位 + 轨迹生成 + w 参数加密），准确率远高于简化版的 ddddocr 模式。
+### Q2: 滑块验证失败怎么办？
+A: 先看返回里的 `stage` 和 `challenge_expired`：
+- `challenge_expired: true`（常见 `captcha_error` / `old challenge`）：challenge 已被使用或过期，**重新获取 challenge** 即可，不是求解器问题；
+- `verify_failed`：缺口定位或轨迹被判定异常，可重试一次新的 challenge；
+- `no_slider`：这个 gt 当前不是滑块类型，用 `/auto` 先探测类型。
 
 ### Q3: 连线(multilink)验证需要 gt+challenge 吗？
 A: 不需要。连线验证码是极验 V4 的类型，使用 `captcha_id` 参数。极验 V3 使用 `gt+challenge`，V4 使用 `captcha_id`，两者不一样。
