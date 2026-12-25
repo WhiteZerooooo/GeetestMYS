@@ -1117,4 +1117,6 @@ if __name__ == '__main__':
     
     # 云平台（Koyeb/Render 等）通过 PORT 环境变量指定监听端口
     port = int(os.environ.get("PORT", "8001"))
-    app.run(host='0.0.0.0', port=port)
+    # HOST 可限定只监听本机（如部署在共享服务器上时设 127.0.0.1）
+    host = os.environ.get("HOST", "0.0.0.0")
+    app.run(host=host, port=port)
