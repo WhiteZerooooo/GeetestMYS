@@ -103,6 +103,8 @@ _DETECT_JS = r"""
   const b = full.getContext('2d').getImageData(0, 0, w, h).data;
   let fullNonZero = 0;
   for (let i = 3; i < b.length; i += 4) if (b[i] > 0) fullNonZero++;
+  let bgNonZero = 0;
+  for (let i = 3; i < a.length; i += 4) if (a[i] > 0) bgNonZero++;
   const colCount = new Array(w).fill(0);
   let minX = w, maxX = -1, minY = h, maxY = -1, count = 0;
   for (let y = 0; y < h; y++) {
@@ -124,7 +126,7 @@ _DETECT_JS = r"""
   }
   const rect = bg.getBoundingClientRect();
   return {
-    w, h, count, minX, maxX, minY, maxY, left, fullNonZero,
+    w, h, count, minX, maxX, minY, maxY, left, fullNonZero, bgNonZero,
     cssW: rect.width, cssH: rect.height,
     scale: rect.width / w
   };
@@ -216,7 +218,7 @@ def solve_slide_with_playwright(
             browser = p.chromium.launch(**launch_kwargs)
             try:
                 ctx = browser.new_context(
-                    viewport={"width": 800, "height": 600},
+                    viewport={"width": 1280, "height": 900},
                     user_agent=UA,
                     locale="zh-CN",
                     timezone_id="Asia/Shanghai",
@@ -264,14 +266,29 @@ def solve_slide_with_playwright(
                     result["error"] = "未出现滑块（可能不是滑块类型）"
                     return result
 
-                # 等 canvas 画完
-                deadline = time.time() + 8
+                # 等 canvas 画完：低配实例（0.1 vCPU）渲染很慢，
+                # 只判断「有像素」会在图只画了一半时就误检缺口（表现为 distance 偏小、
+                # 验证返回「请正确拼合图像」）。要求画满一半以上且缺口位置连续两次一致。
+                deadline = time.time() + 30
                 info = None
+                prev_left = None
+                stable = 0
                 while time.time() < deadline:
                     info = page.evaluate(_DETECT_JS)
-                    if info and not info.get("error") and info.get("fullNonZero", 0) > 1000:
-                        break
-                    time.sleep(0.3)
+                    if info and not info.get("error"):
+                        w, h = info.get("w", 0), info.get("h", 0)
+                        area = w * h
+                        painted = (info.get("fullNonZero", 0) >= area * 0.5
+                                   and info.get("bgNonZero", 0) >= area * 0.4)
+                        if painted and info.get("count", 0) > 0 and info.get("left", -1) >= 0:
+                            if info.get("left") == prev_left:
+                                stable += 1
+                                if stable >= 2:
+                                    break
+                            else:
+                                prev_left = info.get("left")
+                                stable = 0
+                    time.sleep(0.4)
                 log(f"缺口检测: {info}")
                 if not info or info.get("error"):
                     result["stage"] = "detect_failed"
@@ -284,6 +301,13 @@ def solve_slide_with_playwright(
 
                 distance = round(info["left"] * info["scale"], 1)
                 result["distance"] = distance
+                # 失败时随响应返回检测详情，便于定位是「缺口坐标错」还是「行为被判机器」
+                result["detect"] = {
+                    "w": info.get("w"), "h": info.get("h"), "left": info.get("left"),
+                    "scale": round(info.get("scale", 1), 4),
+                    "count": info.get("count"), "fullNonZero": info.get("fullNonZero"),
+                    "bgNonZero": info.get("bgNonZero"),
+                }
                 result["stage"] = "drag"
 
                 box = page.locator(".geetest_slider_button").first.bounding_box()
