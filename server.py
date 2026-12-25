@@ -26,7 +26,11 @@ sessionGet.headers.update({
 start = time.time()
 current_dir = os.path.dirname(os.path.abspath(__file__))
 model_path = os.path.join(current_dir, 'model', 'resnet18.onnx')
-session = ort.InferenceSession(model_path)
+session_opts = ort.SessionOptions()
+# 云端实例 CPU 配额很小（如 Koyeb 免费 0.1 vCPU），线程开多了反而互相抢
+session_opts.intra_op_num_threads = 1
+session_opts.inter_op_num_threads = 1
+session = ort.InferenceSession(model_path, sess_options=session_opts)
 input_name = session.get_inputs()[0].name
 print("加载九宫格模型，耗时:", time.time() - start)
 
@@ -1096,4 +1100,6 @@ if __name__ == '__main__':
     print("  GET /health                             - 健康检查")
     print("=" * 60)
     
-    app.run(host='0.0.0.0', port=8001)
+    # 云平台（Koyeb/Render 等）通过 PORT 环境变量指定监听端口
+    port = int(os.environ.get("PORT", "8001"))
+    app.run(host='0.0.0.0', port=port)
