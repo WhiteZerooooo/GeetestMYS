@@ -15,6 +15,7 @@
 import os
 import random
 import shutil
+import tempfile
 import time
 from typing import Optional
 
@@ -24,8 +25,17 @@ _sync_playwright = None
 LOADER_JS = "https://static.geetest.com/static/js/gt.0.4.9.js"
 CORE_JS = "https://static.geetest.com/static/js/geetest.6.0.9.js"
 API_SERVER = "apiv6.geetest.com"
-UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-      "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+
+# 固定配置（只部署在 rbot1，不再走环境变量）
+# 代提交网关：get.php / ajax.php 由网关服务器代发。
+# rbot1 的机房 IP 会被极验 verify 直接判 forbidden(error_113)
+RELAY = "http://124.221.217.248:5001/transfer/geetest"
+
+# True = headless；False = 有头（服务器上由 xvfb-run 提供虚拟屏）
+HEADLESS = False
+
+# 诊断图片输出目录
+DIAG_DIR = os.path.join(tempfile.gettempdir(), "geetest_diag")
 
 
 def _find_chrome() -> Optional[str]:
@@ -108,12 +118,14 @@ _DETECT_JS = r"""
   let bgNonZero = 0;
   for (let i = 3; i < a.length; i += 4) if (a[i] > 0) bgNonZero++;
   const colCount = new Array(w).fill(0);
+  const holeMask = new Uint8Array(w * h);
   let minX = w, maxX = -1, minY = h, maxY = -1, count = 0;
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
       const i = (y * w + x) * 4;
       const d = Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2]);
       if (d > 70) {
+        holeMask[y * w + x] = 1;
         colCount[x]++; count++;
         if (x < minX) minX = x;
         if (x > maxX) maxX = x;
@@ -126,11 +138,75 @@ _DETECT_JS = r"""
   for (let x = 0; x < w; x++) {
     if (colCount[x] > h * 0.12) { left = x; break; }
   }
+  // 拼图块在 slice 画布里的真实像素（用作形状模板）。
+  // 注意用 alpha>200 的严格阈值：画布外围有一圈半透明阴影，用低阈值会把轮廓撑大 5~6px。
+  const sl = document.querySelector('canvas.geetest_canvas_slice');
+  let pieceLeft = -1, pieceW = 0, pieceTop = -1, pieceH = 0;
+  let pmask = null;
+  if (sl && sl.width && sl.height && sl.width === w && sl.height === h) {
+    const sw = sl.width, sh = sl.height;
+    const sd = sl.getContext('2d').getImageData(0, 0, sw, sh).data;
+    let mnx = sw, mxx = -1, mny = sh, mxy = -1;
+    for (let y = 0; y < sh; y++) {
+      for (let x = 0; x < sw; x++) {
+        if (sd[(y * sw + x) * 4 + 3] > 200) {
+          if (x < mnx) mnx = x;
+          if (x > mxx) mxx = x;
+          if (y < mny) mny = y;
+          if (y > mxy) mxy = y;
+        }
+      }
+    }
+    if (mxx >= 0) {
+      pieceLeft = mnx; pieceTop = mny;
+      pieceW = mxx - mnx + 1; pieceH = mxy - mny + 1;
+      pmask = new Uint8Array(pieceW * pieceH);
+      for (let y = 0; y < pieceH; y++) {
+        for (let x = 0; x < pieceW; x++) {
+          const si = ((mny + y) * sw + (mnx + x)) * 4;
+          pmask[y * pieceW + x] = sd[si + 3] > 200 ? 1 : 0;
+        }
+      }
+    }
+  }
+
+  // 形状重合度匹配：拼图块就是缺口处切下来的，两者轮廓完全一致，
+  // 所以把块掩码平移后与缺口掩码重合度最高的偏移，就是需要拖动的距离。
+  // 不能用像素内容做 SAD——块带高亮描边，内容匹配会跑到偏小的错误位置。
+  let matchX = -1, matchScore = 0;
+  if (pmask) {
+    const px = [], py = [];
+    for (let y = 0; y < pieceH; y++) {
+      for (let x = 0; x < pieceW; x++) {
+        if (pmask[y * pieceW + x]) { px.push(pieceLeft + x); py.push(pieceTop + y); }
+      }
+    }
+    const pArea = px.length;
+    const base = minX - pieceLeft;
+    for (let dy = -4; dy <= 4; dy++) {
+      for (let dx = base - 10; dx <= base + 10; dx++) {
+        let hit = 0;
+        for (let k = 0; k < pArea; k++) {
+          const xx = px[k] + dx, yy = py[k] + dy;
+          if (xx < 0 || xx >= w || yy < 0 || yy >= h) continue;
+          if (holeMask[yy * w + xx]) hit++;
+        }
+        const score = hit / pArea;
+        if (score > matchScore ||
+            (score === matchScore && Math.abs(dx - base) < Math.abs(matchX - base))) {
+          matchScore = score; matchX = dx;
+        }
+      }
+    }
+  }
+
   const rect = bg.getBoundingClientRect();
   return {
     w, h, count, minX, maxX, minY, maxY, left, fullNonZero, bgNonZero,
     cssW: rect.width, cssH: rect.height,
-    scale: rect.width / w
+    scale: rect.width / w,
+    pieceLeft, pieceW, pieceTop, pieceH, matchX,
+    matchScore: Math.round(matchScore * 1000) / 1000
   };
 }
 """
@@ -150,7 +226,8 @@ def _human_track(distance: float) -> list:
         speed = 1.6 + 9.0 * (1 - progress) if progress < 0.6 else 0.8 + 5.0 * (1 - progress)
         step = max(0.6, speed * random.uniform(0.55, 1.15))
         cur = min(cur + step, target)
-        t += random.uniform(0.008, 0.02)
+        # 每步 14~30ms：整体 1~2s 拖完，太快会被极验行为风控判机器
+        t += random.uniform(0.014, 0.03)
         track.append([cur, random.uniform(-0.8, 0.8), t])
     # 回正到真实距离
     back = target - total
@@ -164,16 +241,20 @@ def _human_track(distance: float) -> list:
 def solve_slide_with_playwright(
     gt: str,
     challenge: str,
-    headless: bool = True,
+    headless: Optional[bool] = None,
     timeout: int = 30000,
 ) -> dict:
     """用浏览器求解极验滑块。
+
+    headless 为 None 时用模块常量 HEADLESS（服务器上由 xvfb 提供虚拟屏走有头模式）。
 
     Returns:
         {success, validate, seccode, challenge, error, stage, distance}
         validate/seccode/challenge 取自 getValidate()，其中 challenge 可能已被
         极验追加后缀，调用方应使用返回的 challenge 提交。
     """
+    if headless is None:
+        headless = HEADLESS
     result = {
         "success": False,
         "validate": "",
@@ -199,8 +280,6 @@ def solve_slide_with_playwright(
             args = [
                 "--no-sandbox",
                 "--disable-dev-shm-usage",
-                "--disable-gpu",
-                "--disable-software-rasterizer",
                 "--js-flags=--max-old-space-size=128",
                 "--disable-extensions",
                 "--disable-background-networking",
@@ -210,17 +289,26 @@ def solve_slide_with_playwright(
                 "--disable-blink-features=AutomationControlled",
                 "--mute-audio",
             ]
-            # 注意：不要加 --single-process。实测在 Linux 容器里会导致 CDP 连接失败、
-            # 浏览器直接崩溃（表现为连缺口检测都走不到），内存收益不值得。
+            # 注意：不要加 --disable-gpu / --disable-software-rasterizer。
+            # 这两个参数会让 WebGL 直接不可用，而极验会探测 WebGL/Canvas 指纹，
+            # 没有 WebGL 的浏览器很容易被判定为机器，verify 直接返回 forbidden。
+            # 也不要加 --single-process，实测在 Linux 容器里会导致 CDP 连接失败。
             launch_kwargs = {"headless": headless, "args": args}
             chrome = _find_chrome()
             if chrome:
                 launch_kwargs["executable_path"] = chrome
             browser = p.chromium.launch(**launch_kwargs)
             try:
+                # UA 必须和真实浏览器版本、真实平台一致：之前固定写 Chrome/120 + Windows，
+                # 在 Linux 上 navigator.platform 是 Linux，指纹自相矛盾，容易被判机器
+                real_ver = (browser.version or "120.0.0.0")
+                major = real_ver.split(".")[0]
+                plat = "Windows NT 10.0; Win64; x64" if os.name == "nt" else "X11; Linux x86_64"
+                real_ua = (f"Mozilla/5.0 ({plat}) AppleWebKit/537.36 "
+                           f"(KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36")
                 ctx = browser.new_context(
                     viewport={"width": 1280, "height": 900},
-                    user_agent=UA,
+                    user_agent=real_ua,
                     locale="zh-CN",
                     timezone_id="Asia/Shanghai",
                 )
@@ -231,9 +319,80 @@ def solve_slide_with_playwright(
                 """)
                 page = ctx.new_page()
 
+                # 记录浏览器指纹，便于判断 forbidden 是环境问题还是 IP 问题
+                try:
+                    env = page.evaluate("""() => {
+                        const c = document.createElement('canvas');
+                        const gl = c.getContext('webgl') || c.getContext('experimental-webgl');
+                        let ren = '';
+                        if (gl) {
+                            const d = gl.getExtension('WEBGL_debug_renderer_info');
+                            if (d) ren = gl.getParameter(d.UNMASKED_RENDERER_WEBGL);
+                        }
+                        return {ua: navigator.userAgent, platform: navigator.platform,
+                                webgl: !!gl, renderer: ren, cores: navigator.hardwareConcurrency};
+                    }""")
+                    log(f"环境指纹: {env}")
+                except Exception as e:
+                    log(f"环境指纹获取失败: {e}")
+
+                # 抓包：极验的 verify 请求到底带了什么 Referer/Cookie，返回体又是什么，
+                # 是定位 error_113（服务端 forbidden）唯一靠谱的依据
+                def _on_request(req):
+                    if "geetest.com" in req.url and ("ajax.php" in req.url or "get.php" in req.url):
+                        h = req.headers
+                        log(f"REQ {req.url[:90]} referer={h.get('referer')} "
+                            f"origin={h.get('origin')} cookie={h.get('cookie')}")
+
+                def _on_response(resp):
+                    if "geetest.com" in resp.url and ("ajax.php" in resp.url or "get.php" in resp.url):
+                        try:
+                            body = resp.text()[:600]
+                        except Exception:
+                            body = "<unreadable>"
+                        log(f"RESP {resp.status} {resp.url[:70]} -> {body}")
+
+                page.on("request", _on_request)
+                page.on("response", _on_response)
+
+                # 代提交：把发往极验接口的请求改由网关服务器 IP 发出并回填响应。
+                # 必须完整透传浏览器请求头（cookie / accept / sec-fetch-* 等）和上游
+                # set-cookie，否则极验拿到的请求不像浏览器，答案正确也会判 forbidden。
+                import requests as _rq
+
+                _SKIP_REQ = {"host", "content-length", "connection", "accept-encoding"}
+                _SKIP_RESP = {"content-encoding", "content-length",
+                              "transfer-encoding", "connection", "set-cookie"}
+
+                def _on_route(route):
+                    req = route.request
+                    rest = req.url.split("://", 1)[-1].split("/", 1)[-1]
+                    if not rest:
+                        route.continue_()
+                        return
+                    try:
+                        hdrs = {k: v for k, v in req.headers.items()
+                                if k.lower() not in _SKIP_REQ}
+                        r = _rq.request(
+                            req.method, f"{RELAY}/{rest}",
+                            data=req.post_data.encode() if req.post_data else None,
+                            headers=hdrs, timeout=25)
+                        out = {k: v for k, v in r.headers.items()
+                               if k.lower() not in _SKIP_RESP}
+                        sc = r.raw.headers.getlist("Set-Cookie")
+                        if sc:
+                            out["set-cookie"] = ", ".join(sc)
+                        route.fulfill(status=r.status_code, body=r.content, headers=out)
+                    except Exception as e:
+                        log(f"代提交失败，回退直连: {e}")
+                        route.continue_()
+
+                page.route("**://apiv6.geetest.com/**", _on_route)
+                log(f"极验接口走代提交: {RELAY}")
+
                 result["stage"] = "load_page"
-                page.set_content(_build_page_html(gt, challenge),
-                                 wait_until="domcontentloaded", timeout=timeout)
+                html = _build_page_html(gt, challenge)
+                page.set_content(html, wait_until="domcontentloaded", timeout=timeout)
 
                 # 等组件就绪
                 try:
@@ -282,15 +441,48 @@ def solve_slide_with_playwright(
                         painted = (info.get("fullNonZero", 0) >= area * 0.5
                                    and info.get("bgNonZero", 0) >= area * 0.4)
                         if painted and info.get("count", 0) > 0 and info.get("left", -1) >= 0:
-                            if info.get("left") == prev_left:
+                            # 以模板匹配结果作为稳定判据（没有匹配结果时退回 left）
+                            key = info.get("matchX", -1)
+                            if key <= 0:
+                                key = info.get("left")
+                            if key == prev_left:
                                 stable += 1
                                 if stable >= 2:
                                     break
                             else:
-                                prev_left = info.get("left")
+                                prev_left = key
                                 stable = 0
                     time.sleep(0.4)
                 log(f"缺口检测: {info}")
+                # 诊断：记录关键元素位置，并把两张 canvas 导出，便于核对缺口与拼图块的实际关系
+                try:
+                    diag = page.evaluate("""() => {
+                        const q = s => { const e = document.querySelector(s); if (!e) return null;
+                            const r = e.getBoundingClientRect();
+                            return {x: Math.round(r.x), y: Math.round(r.y),
+                                    w: Math.round(r.width), h: Math.round(r.height)}; };
+                        return {track: q('.geetest_slider'), button: q('.geetest_slider_button'),
+                                slice: q('.geetest_canvas_slice'), bg: q('canvas.geetest_canvas_bg')};
+                    }""")
+                    log(f"元素尺寸: {diag}")
+                except Exception as e:
+                    log(f"元素尺寸获取失败: {e}")
+                if DIAG_DIR:
+                    try:
+                        import base64
+                        os.makedirs(DIAG_DIR, exist_ok=True)
+                        for name, sel in (("bg", "canvas.geetest_canvas_bg"),
+                                          ("full", "canvas.geetest_canvas_fullbg"),
+                                          ("slice", "canvas.geetest_canvas_slice")):
+                            data_url = page.evaluate(
+                                "s => { const e = document.querySelector(s);"
+                                " return e ? e.toDataURL('image/png') : null; }", sel)
+                            if data_url and "," in data_url:
+                                with open(os.path.join(DIAG_DIR, f"geetest_{name}.png"), "wb") as f:
+                                    f.write(base64.b64decode(data_url.split(",", 1)[1]))
+                        log(f"canvas 已导出到 {DIAG_DIR}")
+                    except Exception as e:
+                        log(f"canvas 导出失败: {e}")
                 if not info or info.get("error"):
                     result["stage"] = "detect_failed"
                     result["error"] = f"缺口检测失败: {info}"
@@ -301,6 +493,13 @@ def solve_slide_with_playwright(
                     return result
 
                 distance = round(info["left"] * info["scale"], 1)
+                match_x = info.get("matchX", -1)
+                if match_x > 0:
+                    distance = round(match_x * info["scale"], 1)
+                elif info.get("pieceLeft", -1) >= 0 and info.get("minX", -1) > 0:
+                    distance = round((info["minX"] - info["pieceLeft"]) * info["scale"], 1)
+                elif info.get("minX", -1) > 0:
+                    distance = round(info["minX"] * info["scale"], 1)
                 result["distance"] = distance
                 # 失败时随响应返回检测详情，便于定位是「缺口坐标错」还是「行为被判机器」
                 result["detect"] = {
@@ -308,6 +507,10 @@ def solve_slide_with_playwright(
                     "scale": round(info.get("scale", 1), 4),
                     "count": info.get("count"), "fullNonZero": info.get("fullNonZero"),
                     "bgNonZero": info.get("bgNonZero"),
+                    "pieceLeft": info.get("pieceLeft"), "pieceW": info.get("pieceW"),
+                    "pieceTop": info.get("pieceTop"), "pieceH": info.get("pieceH"),
+                    "minX": info.get("minX"), "maxX": info.get("maxX"),
+                    "matchX": match_x, "matchScore": info.get("matchScore"),
                 }
                 result["stage"] = "drag"
 
@@ -319,10 +522,12 @@ def solve_slide_with_playwright(
 
                 sx = box["x"] + box["width"] / 2
                 sy = box["y"] + box["height"] / 2
+                # 真人看到图会先停顿一下再下手，太机械容易被行为风控
+                time.sleep(random.uniform(1.0, 2.4))
                 page.mouse.move(sx, sy)
-                time.sleep(random.uniform(0.05, 0.12))
+                time.sleep(random.uniform(0.08, 0.18))
                 page.mouse.down()
-                time.sleep(random.uniform(0.04, 0.1))
+                time.sleep(random.uniform(0.08, 0.16))
 
                 track = _human_track(distance)
                 last_t = 0.0

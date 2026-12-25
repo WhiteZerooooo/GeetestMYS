@@ -14,4 +14,6 @@ gtlv>=0.1.5
 playwright>=1.40.0
 
 # 极验 V4 连线(match/multilink)
-wulu-geetest-bypass[all]>=0.3.0
+# 注意：该包只发布在官方 PyPI，无法访问 pypi.org 的网络环境装不上；
+# 需要时可在能上外网的机器 pip download 后离线安装
+# wulu-geetest-bypass[all]>=0.3.0

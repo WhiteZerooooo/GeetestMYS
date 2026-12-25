@@ -1,4 +1,4 @@
-from flask import Flask, request, jsonify
+﻿from flask import Flask, request, jsonify
 import os
 import numpy as np
 import time
@@ -760,7 +760,7 @@ def auto_solve():
 
     if captcha_type == "slide" and playwright_available:
         print("[auto] 滑块 → Playwright 浏览器方案", flush=True)
-        pw_result = solve_slide_with_playwright(gt, challenge, headless=True)
+        pw_result = solve_slide_with_playwright(gt, challenge)
         if pw_result["success"] and pw_result["validate"]:
             return jsonify({"msg": "", "data": {
                 "gt": gt,
@@ -777,7 +777,7 @@ def auto_solve():
             }})
         pw_err = str(pw_result.get("error") or "")
         if (("old challenge" in pw_err) or ("error_02" in pw_err)
-                or pw_result.get("stage") in ("verify_failed", "wait_result", "timeout")):
+                or pw_result.get("stage") in ("verify_failed", "wait_result", "timeout", "captcha_error")):
             return jsonify({"msg": "", "data": {
                 "gt": gt,
                 "challenge": pw_result.get("challenge") or challenge,
@@ -808,7 +808,7 @@ def auto_solve():
     if (not result["validate"] and playwright_available
             and captcha_type is None):
         print("[auto] gtlv 失败，尝试 Playwright 浏览器方案", flush=True)
-        pw_result = solve_slide_with_playwright(gt, challenge, headless=True)
+        pw_result = solve_slide_with_playwright(gt, challenge)
         if pw_result["success"] and pw_result["validate"]:
             result["validate"] = pw_result["validate"]
             result["captcha_type"] = "slide (playwright fallback)"
@@ -864,7 +864,7 @@ def slide():
     pw_consumed = False
     if playwright_available:
         print("[slide] 优先使用 Playwright 浏览器方案", flush=True)
-        pw_result = solve_slide_with_playwright(gt, challenge, headless=True)
+        pw_result = solve_slide_with_playwright(gt, challenge)
         if pw_result["success"] and pw_result["validate"]:
             return jsonify({"msg": "", "data": {
                 "gt": gt,
@@ -884,7 +884,7 @@ def slide():
         err_text = str(pw_result.get("error") or "")
         challenge_invalid = ("old challenge" in err_text) or ("error_02" in err_text)
         pw_consumed = challenge_invalid or pw_result.get("stage") in (
-            "verify_failed", "wait_result", "timeout")
+            "verify_failed", "wait_result", "timeout", "captcha_error")
         print(f"[slide] Playwright 失败: stage={pw_result.get('stage')}, "
               f"error={pw_result.get('error')}", flush=True)
 
@@ -1115,8 +1115,5 @@ if __name__ == '__main__':
     print("  GET /health                             - 健康检查")
     print("=" * 60)
     
-    # 云平台（Koyeb/Render 等）通过 PORT 环境变量指定监听端口
-    port = int(os.environ.get("PORT", "8001"))
-    # HOST 可限定只监听本机（如部署在共享服务器上时设 127.0.0.1）
-    host = os.environ.get("HOST", "0.0.0.0")
-    app.run(host=host, port=port)
+    # 固定只监听本机 8001，由 nginx/systemd 或 ssh 隧道访问
+    app.run(host="127.0.0.1", port=8001)
