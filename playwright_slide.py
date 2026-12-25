@@ -208,9 +208,8 @@ def solve_slide_with_playwright(
                 "--disable-blink-features=AutomationControlled",
                 "--mute-audio",
             ]
-            if os.name != "nt":
-                # 单进程模式能显著降内存，但 Windows 下不稳定，只在 Linux 容器里启用
-                args += ["--single-process", "--no-zygote", "--renderer-process-limit=1"]
+            # 注意：不要加 --single-process。实测在 Linux 容器里会导致 CDP 连接失败、
+            # 浏览器直接崩溃（表现为连缺口检测都走不到），内存收益不值得。
             launch_kwargs = {"headless": headless, "args": args}
             chrome = _find_chrome()
             if chrome:
