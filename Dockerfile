@@ -7,8 +7,9 @@ ENV PYTHONUNBUFFERED=1 \
 WORKDIR /app
 
 # nodejs: PyExecJS 执行 main.js 生成九宫格 w 参数所需
+# libatomic1: playwright 自带 node driver 的运行时依赖（缺失会报 libatomic.so.1 找不到）
 RUN apt-get update \
- && apt-get install -y --no-install-recommends nodejs ca-certificates \
+ && apt-get install -y --no-install-recommends nodejs ca-certificates libatomic1 \
  && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
