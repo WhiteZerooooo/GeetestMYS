@@ -12,9 +12,10 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
+# 用 python -m 调用，避免 pip/playwright 脚本不在 PATH 导致的 exit 127
 # --with-deps 会把 Chromium 运行所需的系统库一并装上
-RUN pip install -r requirements.txt \
- && playwright install --with-deps chromium \
+RUN python -m pip install -r requirements.txt \
+ && python -m playwright install --with-deps chromium \
  && rm -rf /var/lib/apt/lists/*
 
 COPY . .
