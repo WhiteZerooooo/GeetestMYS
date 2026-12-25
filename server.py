@@ -23,16 +23,30 @@ sessionGet.headers.update({
 })
 
 # 加载onnx模型
-start = time.time()
 current_dir = os.path.dirname(os.path.abspath(__file__))
 model_path = os.path.join(current_dir, 'model', 'resnet18.onnx')
-session_opts = ort.SessionOptions()
-# 云端实例 CPU 配额很小（如 Koyeb 免费 0.1 vCPU），线程开多了反而互相抢
-session_opts.intra_op_num_threads = 1
-session_opts.inter_op_num_threads = 1
-session = ort.InferenceSession(model_path, sess_options=session_opts)
-input_name = session.get_inputs()[0].name
-print("加载九宫格模型，耗时:", time.time() - start)
+
+_ort_session = None
+_ort_input = None
+
+
+def get_ort_session():
+    """懒加载九宫格模型。
+
+    云端小内存实例（如 512MB）里，模型常驻会挤占 Chromium 的空间，
+    导致滑块求解时 renderer 被 OOM 杀掉（Target crashed）。
+    """
+    global _ort_session, _ort_input
+    if _ort_session is None:
+        t = time.time()
+        opts = ort.SessionOptions()
+        # 云端 CPU 配额很小，线程开多了反而互相抢
+        opts.intra_op_num_threads = 1
+        opts.inter_op_num_threads = 1
+        _ort_session = ort.InferenceSession(model_path, sess_options=opts)
+        _ort_input = _ort_session.get_inputs()[0].name
+        print("加载九宫格模型，耗时:", time.time() - t)
+    return _ort_session, _ort_input
 
 # 尝试加载 playwright 用于 V6 滑块（浏览器方案，主方案）
 playwright_available = False
@@ -233,7 +247,8 @@ def predict_onnx(icon_image, bg_image):
         target_images.append(data_transforms(bg_img_part))
     
     start_time = time.time()
-    outputs = session.run(None, {input_name: target_images})[0]
+    ort_session, ort_input = get_ort_session()
+    outputs = ort_session.run(None, {ort_input: target_images})[0]
     scores = []
     for i, out_put in enumerate(outputs):
         if i == 0:

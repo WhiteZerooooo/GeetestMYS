@@ -190,19 +190,33 @@ def solve_slide_with_playwright(
 
     try:
         with _sync_playwright() as p:
-            launch_kwargs = {
-                "headless": headless,
-                "args": ["--no-sandbox", "--disable-dev-shm-usage",
-                         "--disable-blink-features=AutomationControlled",
-                         "--disable-gpu", "--mute-audio"],
-            }
+            # 小内存实例（512MB）必须瘦身：默认多进程模型下 renderer 常被 OOM 杀掉
+            # （表现为 BrowserContext.new_page: Target crashed）
+            args = [
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                "--disable-gpu",
+                "--disable-software-rasterizer",
+                "--js-flags=--max-old-space-size=128",
+                "--disable-extensions",
+                "--disable-background-networking",
+                "--disable-sync",
+                "--disable-translate",
+                "--no-first-run",
+                "--disable-blink-features=AutomationControlled",
+                "--mute-audio",
+            ]
+            if os.name != "nt":
+                # 单进程模式能显著降内存，但 Windows 下不稳定，只在 Linux 容器里启用
+                args += ["--single-process", "--no-zygote", "--renderer-process-limit=1"]
+            launch_kwargs = {"headless": headless, "args": args}
             chrome = _find_chrome()
             if chrome:
                 launch_kwargs["executable_path"] = chrome
             browser = p.chromium.launch(**launch_kwargs)
             try:
                 ctx = browser.new_context(
-                    viewport={"width": 1280, "height": 900},
+                    viewport={"width": 800, "height": 600},
                     user_agent=UA,
                     locale="zh-CN",
                     timezone_id="Asia/Shanghai",
