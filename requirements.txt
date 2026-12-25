@@ -13,6 +13,5 @@ gtlv>=0.1.5
 # 或复用系统 Chrome（playwright_slide.py 会自动探测）
 playwright>=1.40.0
 
-# 可选：极验 V4 连线(match/multilink)，依赖较重（rapidocr/opencv 等），
-# 在 512MB 小内存实例上会挤占 Chromium，默认不装；需要时取消下一行注释
-# wulu-geetest-bypass[all]>=0.3.0
+# 极验 V4 连线(match/multilink)
+wulu-geetest-bypass[all]>=0.3.0
