@@ -339,23 +339,6 @@ def _solve_once(
                 )
                 page = ctx.new_page()
 
-                # 记录浏览器指纹，便于判断 forbidden 是环境问题还是 IP 问题
-                try:
-                    env = page.evaluate("""() => {
-                        const c = document.createElement('canvas');
-                        const gl = c.getContext('webgl') || c.getContext('experimental-webgl');
-                        let ren = '';
-                        if (gl) {
-                            const d = gl.getExtension('WEBGL_debug_renderer_info');
-                            if (d) ren = gl.getParameter(d.UNMASKED_RENDERER_WEBGL);
-                        }
-                        return {ua: navigator.userAgent, platform: navigator.platform,
-                                webgl: !!gl, renderer: ren, cores: navigator.hardwareConcurrency};
-                    }""")
-                    log(f"环境指纹: {env}")
-                except Exception as e:
-                    log(f"环境指纹获取失败: {e}")
-
                 # 抓包：极验的 verify 请求到底带了什么 Referer/Cookie，返回体又是什么，
                 # 是定位 error_113（服务端 forbidden）唯一靠谱的依据
                 def _on_request(req):
@@ -413,6 +396,32 @@ def _solve_once(
                                content_type="text/html; charset=utf-8",
                                body=html))
                 page.goto("http://geetest.local/", wait_until="domcontentloaded", timeout=timeout)
+
+                # 记录浏览器指纹。极验会根据客户端特征决定走新版还是旧版流程，
+                # 旧版流程必然 error_03，所以这里把屏幕/窗口尺寸也打出来，
+                # 便于对比「服务进程里跑的 Chrome」和「RDP 桌面里手动跑的 Chrome」。
+                try:
+                    env = page.evaluate("""() => {
+                        const c = document.createElement('canvas');
+                        const gl = c.getContext('webgl') || c.getContext('experimental-webgl');
+                        let ren = '';
+                        if (gl) {
+                            const d = gl.getExtension('WEBGL_debug_renderer_info');
+                            if (d) ren = gl.getParameter(d.UNMASKED_RENDERER_WEBGL);
+                        }
+                        const uaData = navigator.userAgentData;
+                        return {ua: navigator.userAgent, platform: navigator.platform,
+                                webgl: !!gl, renderer: ren, cores: navigator.hardwareConcurrency,
+                                screen: [screen.width, screen.height],
+                                outer: [outerWidth, outerHeight],
+                                inner: [innerWidth, innerHeight],
+                                dpr: devicePixelRatio,
+                                brands: uaData ? uaData.brands.map(b => b.brand + '/' + b.version) : null,
+                                mobile: uaData ? uaData.mobile : null};
+                    }""")
+                    log(f"环境指纹: {env}")
+                except Exception as e:
+                    log(f"环境指纹获取失败: {e}")
 
                 return _run_attempt(page, log)
             finally:
