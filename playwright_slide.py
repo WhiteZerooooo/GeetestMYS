@@ -503,21 +503,31 @@ def _solve_once(
             # 这两个参数会让 WebGL 直接不可用，而极验会探测 WebGL/Canvas 指纹，
             # 没有 WebGL 的浏览器很容易被判定为机器，verify 直接返回 forbidden。
             # 也不要加 --single-process，实测在 Linux 容器里会导致 CDP 连接失败。
-            launch_kwargs = {"headless": headless, "args": args}
+            if headless:
+                # 旧版 --headless 会把 UA 写成 "HeadlessChrome/..."，任何真实用户都不会有
+                # 这个词，极验一眼判定为机器人（verify 阶段 error_113 forbidden）。
+                # 改用新版无头模式：UA 是正常的 Chrome/...，sec-ch-ua 等客户端指纹自动一致，
+                # 无需伪造；同样不需要桌面，关掉远程桌面照样跑。
+                launch_kwargs = {"headless": False, "args": args + ["--headless=new"]}
+            else:
+                launch_kwargs = {"headless": False, "args": args}
             chrome = _find_chrome()
             if chrome:
                 launch_kwargs["executable_path"] = chrome
             browser = p.chromium.launch(**launch_kwargs)
             try:
-                # 不要覆盖 UA，也不要注入指纹脚本。
-                # 手动在服务器上能过、自动化过不去，差别就在这里：UA 被改成
-                # Chrome/158.0.0.0，与 sec-ch-ua 里的完整版本 158.0.8127.37 对不上，
-                # window.chrome 又被替换成空壳，极验据此判定为自动化，
-                # 于是走旧版流程、verify 阶段直接返回 error_03。
-                ctx = browser.new_context(
-                    viewport={"width": 1280, "height": 900},
-                    locale="zh-CN",
-                )
+                # 无头模式（含 --headless=new）UA 一定带 "HeadlessChrome"，这是明确的
+                # 机器人特征。这里在 headless 时把 UA 还原成同主版本的正常 Chrome UA，
+                # 与真实有头 Chrome 逐字节一致，避免极验据此判定自动化。
+                ctx_kwargs = {"viewport": {"width": 1280, "height": 900}, "locale": "zh-CN"}
+                if headless:
+                    major = (browser.version or "158.0.0.0").split(".")[0]
+                    ctx_kwargs["user_agent"] = (
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) "
+                        f"Chrome/{major}.0.0.0 Safari/537.36"
+                    )
+                ctx = browser.new_context(**ctx_kwargs)
                 page = ctx.new_page()
 
                 # 抓包：极验的 verify 请求到底带了什么 Referer/Cookie，返回体又是什么，
