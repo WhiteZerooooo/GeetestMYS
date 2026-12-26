@@ -34,10 +34,10 @@ API_SERVER = "apiv6.geetest.com"
 # 指定浏览器可执行文件；留空则自动探测系统 Chrome
 CHROME_PATH = ""
 
-# 默认有头：只有真实窗口 + 系统级鼠标事件，才和「手动拖动」一致，才能稳定过极验行为风控。
-# 无头模式只能走 CDP 合成鼠标，容易被判机器（本机/服务器都会偶发 error_113 forbidden）。
-# 服务器要「关远程桌面也能跑」：装虚拟显示器驱动，或用 tscon 把会话切到 console 保活。
-HEADLESS = False
+# 默认无头：不显示浏览器窗口，不需要桌面，关掉远程桌面也能跑。
+# 代价是无头只能走 CDP 合成鼠标，极验行为风控会偶发 error_113（约三分之一概率通过），
+# 所以调用方需要在失败时换一个新 challenge 重试（同一 challenge 不能重试）。
+HEADLESS = True
 
 # 诊断图片输出目录
 DIAG_DIR = os.path.join(tempfile.gettempdir(), "geetest_diag")
@@ -240,37 +240,38 @@ def _human_track(distance: float) -> list:
     用固定正弦波会呈现周期性，反而更像脚本，所以这里 y 全部走随机游走。
     """
     total = max(float(distance), 1.0)
-    target = total + random.uniform(1.5, 4.0)      # 略微过冲，稍后回正
+    target = total + random.uniform(1.0, 3.0)      # 略微过冲，稍后回正
     track = []
     cur = 0.0
     y = 0.0
     t = 0.0
     guard = 0
-    while cur < target and guard < 800:
+    while cur < target and guard < 1600:
         guard += 1
         progress = cur / target
-        # 速度曲线：起步加速、中段最快、临近减速
-        if progress < 0.15:
-            base_speed = 0.8 + progress / 0.15 * 2.2          # 0.8 -> 3.0
-        elif progress < 0.75:
-            base_speed = 3.0 + (progress - 0.15) / 0.6 * 2.4  # 3.0 -> 5.4
+        # 速度曲线：起步加速、中段最快、临近减速。整体偏慢，贴近真人拖动节奏
+        # （太快、事件太密会被行为分析判为脚本，手动能过就是节奏更自然）。
+        if progress < 0.2:
+            base_speed = 0.6 + progress / 0.2 * 1.6          # 0.6 -> 2.2
+        elif progress < 0.7:
+            base_speed = 2.2 + (progress - 0.2) / 0.5 * 1.6  # 2.2 -> 3.8
         else:
-            base_speed = 5.4 - (progress - 0.75) / 0.25 * 4.2  # 5.4 -> 1.2
-        step = max(0.5, base_speed * random.uniform(0.55, 1.35))
-        if cur > 6 and random.random() < 0.04:
-            step = -random.uniform(0.5, 1.6)                  # 手抖回拉
+            base_speed = 3.8 - (progress - 0.7) / 0.3 * 3.0  # 3.8 -> 0.8
+        step = max(0.4, base_speed * random.uniform(0.5, 1.4))
+        if cur > 6 and random.random() < 0.06:
+            step = -random.uniform(0.4, 1.4)                  # 手抖回拉
         cur = max(0.0, min(cur + step, target))
         # y 轴随机游走 + 偶发大幅抖动
-        y += random.uniform(-0.6, 0.6)
+        y += random.uniform(-0.7, 0.7)
         if random.random() < 0.05:
             y += random.uniform(-2.0, 2.0)
-        y = max(-3.5, min(3.5, y))
-        # 事件间隔：中段更快，首尾更慢；偶发长停顿
-        dt = random.uniform(0.008, 0.016)
-        if progress < 0.15 or progress > 0.8:
-            dt *= random.uniform(1.2, 1.8)
-        if random.random() < 0.05:
-            dt += random.uniform(0.03, 0.09)
+        y = max(-4.0, min(4.0, y))
+        # 事件间隔：整体偏慢；首尾更慢；偶发明显停顿（真人拖动会中途停一下）
+        dt = random.uniform(0.012, 0.024)
+        if progress < 0.2 or progress > 0.8:
+            dt *= random.uniform(1.3, 2.0)
+        if random.random() < 0.07:
+            dt += random.uniform(0.04, 0.12)
         t += dt
         track.append([cur, y, t])
     # 过冲回正：从过冲位置退回真实距离
@@ -310,12 +311,12 @@ def _approach(page, tx: float, ty: float):
 def _cdp_drag(page, sx: float, sy: float, distance: float, log):
     """用 CDP 注入鼠标事件拖动（非 Windows 或系统级鼠标不可用时的回退方案）。"""
     _approach(page, sx, sy)
-    for _ in range(random.randint(4, 9)):
-        page.mouse.move(sx + random.uniform(-1.2, 1.2),
-                        sy + random.uniform(-1.2, 1.2), steps=1)
-        time.sleep(random.uniform(0.15, 0.35))
+    for _ in range(random.randint(6, 10)):
+        page.mouse.move(sx + random.uniform(-1.5, 1.5),
+                        sy + random.uniform(-1.5, 1.5), steps=1)
+        time.sleep(random.uniform(0.18, 0.4))
     page.mouse.move(sx, sy)
-    time.sleep(random.uniform(0.08, 0.18))
+    time.sleep(random.uniform(0.1, 0.2))
     page.mouse.down()
     time.sleep(random.uniform(0.08, 0.16))
 
@@ -369,14 +370,23 @@ def _os_drag(page, sx: float, sy: float, distance: float, log) -> bool:
         page.bring_to_front()
     except Exception:
         pass
+    # 可靠置前：Chrome 抢前台常被 Windows 前台锁拦下，用「按一下 ALT 解锁 + SetForegroundWindow」，
+    # 再校验 GetForegroundWindow。远程触发时窗口抢不到前台，是 server 里失败最常见的原因。
+    fg_ok = False
     try:
         hwnd = user32.FindWindowW(0, ctypes.c_wchar_p("GeetestSolver"))
         if hwnd:
             user32.ShowWindow(hwnd, 9)          # SW_RESTORE
+            VK_MENU = 0x12
+            user32.keybd_event(VK_MENU, 0, 0, 0)
             user32.SetForegroundWindow(hwnd)
+            user32.keybd_event(VK_MENU, 0, 2, 0)  # 释放 ALT
+            time.sleep(0.15)
+            fg_ok = (user32.GetForegroundWindow() == hwnd)
     except Exception:
         pass
-    time.sleep(0.4)
+    log(f"Chrome 置前: {'成功' if fg_ok else '失败(系统级鼠标可能落不到窗口上)'}")
+    time.sleep(0.35)
 
     # 记录页面实际收到的 mousemove 坐标，用于校准视口原点与自检落点。
     try:
@@ -443,25 +453,31 @@ def _os_drag(page, sx: float, sy: float, distance: float, log) -> bool:
         log("落点自检未收到 mousemove，无法确认落点（窗口可能未聚焦）")
     log(f"OS 拖动: 视口原点=({ox:.0f},{oy:.0f}) dpr={dpr} 按钮屏幕坐标=({bx},{by})")
 
+    # 先在图片区域扫两眼（真人会先看缺口在哪），再移向滑块
+    for _ in range(random.randint(1, 3)):
+        wx = bx + random.randint(-110, 110)
+        wy = max(4, by - random.randint(70, 170))   # 缺口在滑块上方
+        move_to(wx, wy)
+        time.sleep(random.uniform(0.2, 0.55))
     # 从附近位置移向滑块，像真人一样接近
     ax = bx + random.randint(-160, 160)
     ay = by + random.randint(-110, 110)
     move_to(ax, ay)
-    time.sleep(random.uniform(0.05, 0.12))
+    time.sleep(random.uniform(0.06, 0.15))
     steps = random.randint(10, 18)
     for i in range(1, steps + 1):
         p = i / steps
         e = 1 - (1 - p) ** 2
         move_to(int(round(ax + (bx - ax) * e + random.uniform(-1.5, 1.5))),
                 int(round(ay + (by - ay) * e + random.uniform(-1.5, 1.5))))
-        time.sleep(random.uniform(0.01, 0.02))
+        time.sleep(random.uniform(0.012, 0.028))
     move_to(bx, by)
-    # 看一眼再动手，停留期间光标轻微抖动
-    for _ in range(random.randint(4, 8)):
-        move_to(bx + random.randint(-1, 1), by + random.randint(-1, 1))
-        time.sleep(random.uniform(0.12, 0.3))
+    # 停在滑块上「看一眼」，停留期间光标轻微抖动，模拟真人反应时间
+    for _ in range(random.randint(6, 10)):
+        move_to(bx + random.randint(-2, 2), by + random.randint(-2, 2))
+        time.sleep(random.uniform(0.15, 0.38))
     move_to(bx, by)
-    time.sleep(random.uniform(0.06, 0.14))
+    time.sleep(random.uniform(0.08, 0.18))
 
     user32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
     time.sleep(random.uniform(0.08, 0.16))
