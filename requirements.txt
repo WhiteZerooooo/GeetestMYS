@@ -4,16 +4,6 @@ Pillow
 requests
 onnxruntime
 PyExecJS
-
-# 文字点选(click/fullpage/word) + V3 滑块兜底
 gtlv>=0.1.5
-
-# V6 滑块(multilink) 浏览器方案（主方案）
-# 部署时还需安装浏览器: playwright install chromium
-# 或复用系统 Chrome（playwright_slide.py 会自动探测）
 playwright>=1.40.0
-
-# 极验 V4 连线(match/multilink)
-# 注意：该包只发布在官方 PyPI，无法访问 pypi.org 的网络环境装不上；
-# 需要时可在能上外网的机器 pip download 后离线安装
 wulu-geetest-bypass[all]>=0.3.0

@@ -1,4 +1,4 @@
-﻿"""Playwright 版极验滑块（V6 / type=multilink）求解器。
+"""Playwright 版极验滑块（V6 / type=multilink）求解器。
 
 思路：不逆向 w 参数，直接让浏览器加载极验官方 JS，由它自己完成
 设备指纹、w 生成与加密；我们只负责两件事：
