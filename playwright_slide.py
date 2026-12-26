@@ -1,4 +1,4 @@
-"""Playwright 版极验滑块（V6 / type=multilink）求解器。
+﻿"""Playwright 版极验滑块（V6 / type=multilink）求解器。
 
 思路：不逆向 w 参数，直接让浏览器加载极验官方 JS，由它自己完成
 设备指纹、w 生成与加密；我们只负责两件事：
@@ -26,10 +26,7 @@ LOADER_JS = "https://static.geetest.com/static/js/gt.0.4.9.js"
 CORE_JS = "https://static.geetest.com/static/js/geetest.6.0.9.js"
 API_SERVER = "apiv6.geetest.com"
 
-# 固定配置（只部署在 rbot1，不再走环境变量）
-# 代提交网关：get.php / ajax.php 由网关服务器代发。
-# rbot1 的机房 IP 会被极验 verify 直接判 forbidden(error_113)
-RELAY = "http://124.221.217.248:5001/transfer/geetest"
+# 直接由本机浏览器请求极验接口，不经过外部中转。
 
 # True = headless；False = 有头（服务器上由 xvfb-run 提供虚拟屏）
 HEADLESS = False
@@ -355,40 +352,7 @@ def solve_slide_with_playwright(
                 page.on("request", _on_request)
                 page.on("response", _on_response)
 
-                # 代提交：把发往极验接口的请求改由网关服务器 IP 发出并回填响应。
-                # 必须完整透传浏览器请求头（cookie / accept / sec-fetch-* 等）和上游
-                # set-cookie，否则极验拿到的请求不像浏览器，答案正确也会判 forbidden。
-                import requests as _rq
-
-                _SKIP_REQ = {"host", "content-length", "connection", "accept-encoding"}
-                _SKIP_RESP = {"content-encoding", "content-length",
-                              "transfer-encoding", "connection", "set-cookie"}
-
-                def _on_route(route):
-                    req = route.request
-                    rest = req.url.split("://", 1)[-1].split("/", 1)[-1]
-                    if not rest:
-                        route.continue_()
-                        return
-                    try:
-                        hdrs = {k: v for k, v in req.headers.items()
-                                if k.lower() not in _SKIP_REQ}
-                        r = _rq.request(
-                            req.method, f"{RELAY}/{rest}",
-                            data=req.post_data.encode() if req.post_data else None,
-                            headers=hdrs, timeout=25)
-                        out = {k: v for k, v in r.headers.items()
-                               if k.lower() not in _SKIP_RESP}
-                        sc = r.raw.headers.getlist("Set-Cookie")
-                        if sc:
-                            out["set-cookie"] = ", ".join(sc)
-                        route.fulfill(status=r.status_code, body=r.content, headers=out)
-                    except Exception as e:
-                        log(f"代提交失败，回退直连: {e}")
-                        route.continue_()
-
-                page.route("**://apiv6.geetest.com/**", _on_route)
-                log(f"极验接口走代提交: {RELAY}")
+                log("极验接口使用浏览器直连，不经过中转")
 
                 result["stage"] = "load_page"
                 html = _build_page_html(gt, challenge)

@@ -1115,5 +1115,5 @@ if __name__ == '__main__':
     print("  GET /health                             - 健康检查")
     print("=" * 60)
     
-    # 固定只监听本机 8001，由 nginx/systemd 或 ssh 隧道访问
-    app.run(host="127.0.0.1", port=8001)
+    # 监听所有网卡，使其他机器上的 ZeroBot 可以访问；部署时需开放 TCP 8001。
+    app.run(host="0.0.0.0", port=8001)
