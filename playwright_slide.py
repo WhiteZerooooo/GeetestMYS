@@ -86,7 +86,7 @@ window.__ready = false;
 window.__result = null;
 window.__error = null;
 window.initGeetest({
-  gt: "%s", challenge: "%s", offline: false, new_captcha: false,
+  gt: "%s", challenge: "%s", offline: false, new_captcha: true,
   product: "embed", width: "100%%", lang: "zh-cn", https: true,
   protocol: "https://", api_server: "%s"
 }, function (obj) {
@@ -241,15 +241,10 @@ def solve_slide_with_playwright(
     headless: Optional[bool] = None,
     timeout: int = 30000,
 ) -> dict:
-    """外层：error_03（param decrypt error）是组件初始化时的偶发错位，
-    它不会消耗 challenge，可以直接用同一个 challenge 重来，因此自动重试一次。"""
-    result = _solve_once(gt, challenge, headless, timeout)
-    if not result.get("success") and "error_03" in str(result.get("error", "")):
-        print("[playwright_slide] error_03 参数解密失败，用同一 challenge 重试一次")
-        retry = _solve_once(gt, challenge, headless, timeout)
-        retry["retried"] = True
-        return retry
-    return result
+    """外层：error_03 只在「探测阶段」会自愈（极验自己会重试），
+    而 verify 阶段的 error_03 说明 challenge 已消耗，重试必然 old challenge，
+    所以这里不再整体重试，直接返回。"""
+    return _solve_once(gt, challenge, headless, timeout)
 
 
 def _solve_once(
@@ -355,8 +350,15 @@ def _solve_once(
                 def _on_request(req):
                     if "geetest.com" in req.url and ("ajax.php" in req.url or "get.php" in req.url):
                         h = req.headers
+                        body = ""
+                        try:
+                            body = req.post_data or ""
+                        except Exception:
+                            pass
                         log(f"REQ {req.url[:90]} referer={h.get('referer')} "
                             f"origin={h.get('origin')} cookie={h.get('cookie')}")
+                        if body:
+                            log(f"  POST({len(body)}): {body[:120]}")
 
                 def _on_response(resp):
                     if "geetest.com" in resp.url and ("ajax.php" in resp.url or "get.php" in resp.url):
@@ -401,27 +403,36 @@ def _solve_once(
 
                 result["stage"] = "wait_slider"
                 # 首次类型探测（ajax.php）偶发 error_03 时，极验会显示
-                # 「网络不给力 / 点击重试」而不加载滑块，必须像真人一样点掉重试
+                # 「网络不给力 / Click to retry」而不加载滑块，必须像真人一样点掉重试
                 slider_ok = False
-                for _ in range(4):
+                for i in range(5):
                     try:
-                        page.wait_for_selector(".geetest_slider_button", state="visible", timeout=6000)
+                        page.wait_for_selector(".geetest_slider_button", state="visible", timeout=5000)
                         slider_ok = True
                         break
                     except Exception:
-                        clicked = page.evaluate("""() => {
-                            const nodes = Array.from(document.querySelectorAll('*')).reverse();
-                            const hit = nodes.find(n => {
-                                const t = (n.innerText || '').trim();
-                                return t && t.length <= 12 &&
-                                    (t.indexOf('重试') >= 0 || t.toLowerCase().indexOf('retry') >= 0);
-                            });
-                            if (hit) { hit.click(); return hit.innerText.trim(); }
-                            return '';
-                        }""")
-                        log(f"未出现滑块，点击重试: {clicked!r}")
-                        if not clicked:
-                            time.sleep(1.5)
+                        pass
+                    clicked = page.evaluate("""() => {
+                        const all = Array.from(document.querySelectorAll('a,span,div,p,button'));
+                        const cand = all.filter(n => {
+                            const t = (n.innerText || '').trim();
+                            if (!t || t.length > 30) return false;
+                            return t.indexOf('重试') >= 0 || t.toLowerCase().indexOf('retry') >= 0;
+                        });
+                        // 取最深的那个（子节点最少），点它才能命中真正的重试按钮
+                        cand.sort((a, b) => a.querySelectorAll('*').length - b.querySelectorAll('*').length);
+                        const el = cand[0];
+                        if (el) { el.click(); return el.innerText.trim(); }
+                        return '';
+                    }""")
+                    log(f"未出现滑块（第{i + 1}轮），点击重试: {clicked!r}")
+                    if not clicked:
+                        try:
+                            txt = page.evaluate("() => (document.body.innerText || '').slice(0, 100)")
+                            log(f"页面文本: {txt!r}")
+                        except Exception:
+                            pass
+                        time.sleep(1.5)
                 if not slider_ok:
                     result["stage"] = "no_slider"
                     result["error"] = "未出现滑块（可能不是滑块类型）"
