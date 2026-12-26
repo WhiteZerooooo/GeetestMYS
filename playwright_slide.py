@@ -400,9 +400,29 @@ def _solve_once(
                         log(f"点击按钮失败: {e}")
 
                 result["stage"] = "wait_slider"
-                try:
-                    page.wait_for_selector(".geetest_slider_button", state="visible", timeout=15000)
-                except Exception:
+                # 首次类型探测（ajax.php）偶发 error_03 时，极验会显示
+                # 「网络不给力 / 点击重试」而不加载滑块，必须像真人一样点掉重试
+                slider_ok = False
+                for _ in range(4):
+                    try:
+                        page.wait_for_selector(".geetest_slider_button", state="visible", timeout=6000)
+                        slider_ok = True
+                        break
+                    except Exception:
+                        clicked = page.evaluate("""() => {
+                            const nodes = Array.from(document.querySelectorAll('*')).reverse();
+                            const hit = nodes.find(n => {
+                                const t = (n.innerText || '').trim();
+                                return t && t.length <= 12 &&
+                                    (t.indexOf('重试') >= 0 || t.toLowerCase().indexOf('retry') >= 0);
+                            });
+                            if (hit) { hit.click(); return hit.innerText.trim(); }
+                            return '';
+                        }""")
+                        log(f"未出现滑块，点击重试: {clicked!r}")
+                        if not clicked:
+                            time.sleep(1.5)
+                if not slider_ok:
                     result["stage"] = "no_slider"
                     result["error"] = "未出现滑块（可能不是滑块类型）"
                     return result
