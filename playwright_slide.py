@@ -11,8 +11,9 @@
 - 加载器必须是 gt.0.4.9.js（gt.0.js 是 404），且 api_server 必须为 apiv6.geetest.com；
 - 米游社这个 gt 的 gettype.php 恒返回 fullpage，真正的验证类型由 ajax.php 决定，
   所以要先点「点击按钮进行验证」，等它自己加载 slide 库并渲染出滑块；
-- 首次请求偶发「网络不给力」（服务端解不开 w），此时 challenge 未被消耗，
-  在同一浏览器上下文里重新初始化并重发请求即可成功，所以整个流程包了重试。
+- 探测阶段报「网络不给力」时极验会换一个新的 challenge，那个 validate 对调用方无效，
+  所以不做重试，直接失败让调用方重新取 challenge；
+- 不要伪造 UA / window.chrome 等指纹：极验会因此改走旧版流程并在 verify 阶段报 error_03。
 """
 import os
 import random
@@ -38,9 +39,6 @@ HEADLESS = False
 
 # 诊断图片输出目录
 DIAG_DIR = os.path.join(tempfile.gettempdir(), "geetest_diag")
-
-# 同一浏览器上下文内的最大尝试次数：首次请求偶发失败时重发
-MAX_ATTEMPTS = 3
 
 
 def _find_chrome() -> Optional[str]:
@@ -96,8 +94,7 @@ window.__ready = false;
 window.__result = null;
 window.__error = null;
 window.__initCount = 0;
-// 极验首次请求偶发「网络不给力」，需要能重新初始化组件后重发请求。
-// 复用同一个浏览器上下文，cookie 保留，效果等同真人点「重试」。
+// 极验组件初始化入口；需要重开流程时可再次调用（会清空容器并重置状态）
 window.__doInit = function () {
   window.__ready = false;
   window.__result = null;
@@ -122,22 +119,6 @@ window.__doInit = function () {
 window.__doInit();
 </script></body></html>
 """ % (CORE_JS, LOADER_JS, gt, challenge, API_SERVER)
-
-
-# 点掉页面上的「重试 / Click to retry」按钮（极验自己弹的，点它等价于重发请求）
-_CLICK_RETRY_JS = r"""() => {
-  const all = Array.from(document.querySelectorAll('a,span,div,p,button'));
-  const cand = all.filter(n => {
-    const t = (n.innerText || '').trim();
-    if (!t || t.length > 30) return false;
-    return t.indexOf('重试') >= 0 || t.toLowerCase().indexOf('retry') >= 0;
-  });
-  // 取最深的那个（子节点最少），点它才能命中真正的重试按钮
-  cand.sort((a, b) => a.querySelectorAll('*').length - b.querySelectorAll('*').length);
-  const el = cand[0];
-  if (el) { el.click(); return el.innerText.trim(); }
-  return '';
-}"""
 
 
 # 在页面里计算缺口：canvas_bg 有洞，canvas_fullbg 完整，两图相减即缺口区域
@@ -295,8 +276,8 @@ def solve_slide_with_playwright(
 ) -> dict:
     """求解滑块。
 
-    「网络不给力」（服务端解不开 w）不消耗 challenge，所以这里在同一浏览器
-    上下文内最多重发 MAX_ATTEMPTS 次请求，行为等同真人点「重试」。
+    challenge 与 validate 是绑定的，极验内部换 challenge 后拿到的 validate 调用方用不了，
+    所以失败就直接返回，由调用方重新取 challenge。
     """
     return _solve_once(gt, challenge, headless, timeout)
 
@@ -330,19 +311,12 @@ def _solve_once(
 
     try:
         with _sync_playwright() as p:
-            # 小内存实例（512MB）必须瘦身：默认多进程模型下 renderer 常被 OOM 杀掉
-            # （表现为 BrowserContext.new_page: Target crashed）
+            # 只留必要参数。--disable-background-networking / --js-flags 这类开关会让浏览器
+            # 行为和真实 Chrome 不一致，极验会据此走另一套（旧版）流程并直接报 error_03。
             args = [
                 "--no-sandbox",
                 "--disable-dev-shm-usage",
-                "--js-flags=--max-old-space-size=128",
-                "--disable-extensions",
-                "--disable-background-networking",
-                "--disable-sync",
-                "--disable-translate",
-                "--no-first-run",
                 "--disable-blink-features=AutomationControlled",
-                "--mute-audio",
             ]
             # 注意：不要加 --disable-gpu / --disable-software-rasterizer。
             # 这两个参数会让 WebGL 直接不可用，而极验会探测 WebGL/Canvas 指纹，
@@ -354,24 +328,15 @@ def _solve_once(
                 launch_kwargs["executable_path"] = chrome
             browser = p.chromium.launch(**launch_kwargs)
             try:
-                # UA 必须和真实浏览器版本、真实平台一致：之前固定写 Chrome/120 + Windows，
-                # 在 Linux 上 navigator.platform 是 Linux，指纹自相矛盾，容易被判机器
-                real_ver = (browser.version or "120.0.0.0")
-                major = real_ver.split(".")[0]
-                plat = "Windows NT 10.0; Win64; x64" if os.name == "nt" else "X11; Linux x86_64"
-                real_ua = (f"Mozilla/5.0 ({plat}) AppleWebKit/537.36 "
-                           f"(KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36")
+                # 不要覆盖 UA，也不要注入指纹脚本。
+                # 手动在服务器上能过、自动化过不去，差别就在这里：UA 被改成
+                # Chrome/158.0.0.0，与 sec-ch-ua 里的完整版本 158.0.8127.37 对不上，
+                # window.chrome 又被替换成空壳，极验据此判定为自动化，
+                # 于是走旧版流程、verify 阶段直接返回 error_03。
                 ctx = browser.new_context(
                     viewport={"width": 1280, "height": 900},
-                    user_agent=real_ua,
                     locale="zh-CN",
-                    timezone_id="Asia/Shanghai",
                 )
-                ctx.add_init_script("""
-                    Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-                    Object.defineProperty(navigator, 'languages', { get: () => ['zh-CN', 'zh', 'en'] });
-                    window.chrome = { runtime: {} };
-                """)
                 page = ctx.new_page()
 
                 # 记录浏览器指纹，便于判断 forbidden 是环境问题还是 IP 问题
@@ -449,20 +414,7 @@ def _solve_once(
                                body=html))
                 page.goto("http://geetest.local/", wait_until="domcontentloaded", timeout=timeout)
 
-                # 同一浏览器上下文内重发：cookie 保留，等同真人点「重试」
-                last = result
-                for attempt in range(1, MAX_ATTEMPTS + 1):
-                    last = _run_attempt(page, attempt, log)
-                    if last["success"]:
-                        return last
-                    if not last.get("_retry"):
-                        last.pop("_retry", None)
-                        return last
-                    log(f"第 {attempt} 次失败（stage={last['stage']} error={last['error']}），"
-                        f"重发请求")
-                    time.sleep(random.uniform(0.8, 1.6))
-                last.pop("_retry", None)
-                return last
+                return _run_attempt(page, log)
             finally:
                 try:
                     browser.close()
@@ -476,25 +428,17 @@ def _solve_once(
         return result
 
 
-def _run_attempt(page, attempt: int, log) -> dict:
-    """在同一页面里跑一次完整求解；失败时通过 _retry 标记是否需要重发。"""
+def _run_attempt(page, log) -> dict:
+    """在页面里跑一次完整求解。"""
     result = _new_result()
 
-    # 第 1 次用页面加载时的初始化；之后重新 initGeetest（cookie 保留）
-    if attempt > 1:
-        try:
-            page.evaluate("() => window.__doInit && window.__doInit()")
-        except Exception as e:
-            log(f"重新初始化失败: {e}")
-
-    # 等组件就绪；期间若弹出「网络不给力 + 重试」就点掉
+    # 等组件就绪（get.php 回来并 appendTo 完成）
     result["stage"] = "wait_ready"
     ready = False
     deadline = time.time() + 20
     while time.time() < deadline:
         try:
-            st = page.evaluate(
-                "() => ({ready: !!window.__ready, err: window.__error, n: window.__initCount})")
+            st = page.evaluate("() => ({ready: !!window.__ready, err: window.__error})")
         except Exception as e:
             log(f"读取组件状态失败: {e}")
             st = {}
@@ -505,15 +449,11 @@ def _run_attempt(page, attempt: int, log) -> dict:
             result["stage"] = "captcha_error"
             result["error"] = str(st["err"])
             break
-        clicked = page.evaluate(_CLICK_RETRY_JS)
-        if clicked:
-            log(f"就绪阶段出现重试按钮，点击: {clicked!r}")
-        time.sleep(0.5)
+        time.sleep(0.3)
     if not ready:
         if not result["error"]:
             result["stage"] = "not_ready"
             result["error"] = "验证码组件未就绪"
-        result["_retry"] = True
         return result
 
     result["stage"] = "click_radar"
@@ -526,29 +466,17 @@ def _run_attempt(page, attempt: int, log) -> dict:
             log(f"点击按钮失败: {e}")
 
     result["stage"] = "wait_slider"
-    # 首次类型探测（ajax.php）偶发 error_03 时，极验会显示
-    # 「网络不给力 / Click to retry」而不加载滑块，必须像真人一样点掉重试
-    slider_ok = False
-    for i in range(5):
+    # 探测阶段若报「网络不给力」，SDK 会换一个新的 challenge，那个 validate 对调用方
+    # 无效，所以这里不重试，直接失败，让调用方重新取一个 challenge 再来。
+    try:
+        page.wait_for_selector(".geetest_slider_button", state="visible", timeout=15000)
+    except Exception:
         try:
-            page.wait_for_selector(".geetest_slider_button", state="visible", timeout=5000)
-            slider_ok = True
-            break
+            txt = page.evaluate("() => (document.body.innerText || '').slice(0, 80)")
         except Exception:
-            pass
-        clicked = page.evaluate(_CLICK_RETRY_JS)
-        log(f"未出现滑块（第{i + 1}轮），点击重试: {clicked!r}")
-        if not clicked:
-            try:
-                txt = page.evaluate("() => (document.body.innerText || '').slice(0, 100)")
-                log(f"页面文本: {txt!r}")
-            except Exception:
-                pass
-            time.sleep(1.5)
-    if not slider_ok:
+            txt = ""
         result["stage"] = "no_slider"
-        result["error"] = "未出现滑块（可能不是滑块类型）"
-        result["_retry"] = True
+        result["error"] = f"未出现滑块（探测阶段失败）: {txt!r}"
         return result
 
     # 等 canvas 画完：低配实例（0.1 vCPU）渲染很慢，
@@ -611,12 +539,10 @@ def _run_attempt(page, attempt: int, log) -> dict:
     if not info or info.get("error"):
         result["stage"] = "detect_failed"
         result["error"] = f"缺口检测失败: {info}"
-        result["_retry"] = True
         return result
     if info.get("left", -1) < 0:
         result["stage"] = "detect_failed"
         result["error"] = f"未找到缺口: {info}"
-        result["_retry"] = True
         return result
 
     distance = round(info["left"] * info["scale"], 1)
@@ -645,7 +571,6 @@ def _run_attempt(page, attempt: int, log) -> dict:
     if not box:
         result["stage"] = "no_slider"
         result["error"] = "无法获取滑块位置"
-        result["_retry"] = True
         return result
 
     sx = box["x"] + box["width"] / 2
@@ -697,11 +622,6 @@ def _run_attempt(page, attempt: int, log) -> dict:
         result["stage"] = "verify_failed"
         result["error"] = str(err) if err else (tip or "验证未通过")
         log(f"验证失败 distance={distance} tip={tip!r} err={err!r}")
-        blob = f"{tip} {err}"
-        # 「网络不给力」= 服务端解不开 w，challenge 未消耗，可以重发；
-        # 拼合失败/行为异常则是我们自己算错或轨迹被识别，重发也没用
-        result["_retry"] = ("网络不给力" in blob or "decrypt" in blob
-                            or "error_03" in blob)
     return result
 
 
