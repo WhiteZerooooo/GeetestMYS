@@ -34,8 +34,10 @@ API_SERVER = "apiv6.geetest.com"
 # 指定浏览器可执行文件；留空则自动探测系统 Chrome
 CHROME_PATH = ""
 
-# True = headless（无窗口，不需要桌面，关掉远程桌面也能跑）；False = 有头
-HEADLESS = True
+# 默认有头：只有真实窗口 + 系统级鼠标事件，才和「手动拖动」一致，才能稳定过极验行为风控。
+# 无头模式只能走 CDP 合成鼠标，容易被判机器（本机/服务器都会偶发 error_113 forbidden）。
+# 服务器要「关远程桌面也能跑」：装虚拟显示器驱动，或用 tscon 把会话切到 console 保活。
+HEADLESS = False
 
 # 诊断图片输出目录
 DIAG_DIR = os.path.join(tempfile.gettempdir(), "geetest_diag")
@@ -362,14 +364,21 @@ def _os_drag(page, sx: float, sy: float, distance: float, log) -> bool:
         ny = int(round(y * 65535 / max(sh - 1, 1)))
         user32.mouse_event(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, nx, ny, 0, 0)
 
+    # 尽量把 Chrome 窗口置前并聚焦，否则系统级鼠标注入会落到别的窗口上。
     try:
         page.bring_to_front()
     except Exception:
         pass
-    time.sleep(0.3)
+    try:
+        hwnd = user32.FindWindowW(0, ctypes.c_wchar_p("GeetestSolver"))
+        if hwnd:
+            user32.ShowWindow(hwnd, 9)          # SW_RESTORE
+            user32.SetForegroundWindow(hwnd)
+    except Exception:
+        pass
+    time.sleep(0.4)
 
-    # 校准视口原点在屏幕坐标中的位置：事件的 screenX - clientX 即视口左上角。
-    # 这样不用去猜 Chrome 工具栏高度/边框/DPI，运行期实测最稳。
+    # 记录页面实际收到的 mousemove 坐标，用于校准视口原点与自检落点。
     try:
         page.evaluate("""() => {
             window.__lm = null;
@@ -379,25 +388,59 @@ def _os_drag(page, sx: float, sy: float, distance: float, log) -> bool:
                     e => { window.__lm = [e.clientX, e.clientY, e.screenX, e.screenY]; }, true);
             }
         }""")
-        move_to(400, 400)
+        geo = page.evaluate("""() => ({sx: screenX, sy: screenY,
+            ow: outerWidth, oh: outerHeight, iw: innerWidth, ih: innerHeight,
+            dpr: devicePixelRatio || 1})""")
+        dpr = geo["dpr"] or 1
+        bd = (geo["ow"] - geo["iw"]) / 2.0
+        ox0 = geo["sx"] + bd                              # 视口原点 X（CSS px，估算）
+        oy0 = geo["sy"] + (geo["oh"] - geo["ih"]) - bd    # 视口原点 Y（CSS px，估算）
+        # 先把光标移到窗口正中（一定在页面内），读回实测 screenX-clientX 得到原点
+        cxp = int((ox0 + geo["iw"] / 2.0) * dpr)
+        cyp = int((oy0 + geo["ih"] / 2.0) * dpr)
+        move_to(cxp, cyp)
         time.sleep(0.06)
-        move_to(402, 402)
-        time.sleep(0.1)
+        move_to(cxp + 2, cyp + 2)
+        time.sleep(0.12)
         m = page.evaluate("window.__lm")
-        dpr = page.evaluate("window.devicePixelRatio || 1") or 1
     except Exception as e:
         log(f"坐标校准失败，回退 CDP: {e}")
         return False
-    if not m:
-        log("坐标校准失败（未收到 mousemove），回退 CDP")
-        return False
-    ox = m[2] - m[0]   # 视口原点 X（CSS px）
-    oy = m[3] - m[1]   # 视口原点 Y（CSS px）
+    if m:
+        ox = m[2] - m[0]   # 视口原点 X（CSS px），实测最准
+        oy = m[3] - m[1]   # 视口原点 Y（CSS px）
+    else:
+        ox, oy = ox0, oy0  # 没收到 mousemove（窗口未置顶）时退回几何估算
+        log(f"未收到 mousemove，使用几何估算原点=({ox:.0f},{oy:.0f})")
 
     def to_phys(px, py):
         return int(round((ox + px) * dpr)), int(round((oy + py) * dpr))
 
+    # 落点自检：把光标移到滑块中心，读回页面实际收到的 client 坐标，
+    # 确认光标真的落在按钮上；偏差过大就用实测值修正原点再移一次。
+    # 这样「没拖到」不再是黑盒——日志会直接显示落点偏差。
     bx, by = to_phys(sx, sy)
+    page.evaluate("window.__lm = null")
+    move_to(bx, by)
+    time.sleep(0.05)
+    move_to(bx + 1, by + 1)
+    time.sleep(0.1)
+    lm = page.evaluate("window.__lm")
+    if lm:
+        ex = lm[0] - sx
+        ey = lm[1] - sy
+        if abs(ex) > 6 or abs(ey) > 6:
+            ox = ox - ex           # 实测偏差修正原点
+            oy = oy - ey
+            bx, by = to_phys(sx, sy)
+            move_to(bx, by)
+            time.sleep(0.06)
+            log(f"落点偏差=({ex:.1f},{ey:.1f})，修正原点=({ox:.0f},{oy:.0f}) "
+                f"按钮屏幕坐标=({bx},{by})")
+        else:
+            log(f"落点自检通过：光标已在按钮上（偏差 {ex:.1f},{ey:.1f}px）")
+    else:
+        log("落点自检未收到 mousemove，无法确认落点（窗口可能未聚焦）")
     log(f"OS 拖动: 视口原点=({ox:.0f},{oy:.0f}) dpr={dpr} 按钮屏幕坐标=({bx},{by})")
 
     # 从附近位置移向滑块，像真人一样接近
@@ -427,7 +470,8 @@ def _os_drag(page, sx: float, sy: float, distance: float, log) -> bool:
     log(f"OS 拖拽轨迹: {len(track)} 个事件, 时长 {track[-1][2]:.2f}s, 距离 {distance}")
     last_t = 0.0
     for x, dy, t in track:
-        move_to(bx + int(round(x)), by + int(round(dy)))
+        # x/dy 是 CSS px，换算成物理像素再叠加到按钮的物理坐标上
+        move_to(bx + int(round(x * dpr)), by + int(round(dy * dpr)))
         dt = t - last_t
         last_t = t
         if dt > 0:
@@ -511,6 +555,9 @@ def _solve_once(
                 launch_kwargs = {"headless": False, "args": args + ["--headless=new"]}
             else:
                 launch_kwargs = {"headless": False, "args": args}
+            # 去掉 Playwright 默认注入的 --enable-automation：这是最直白的自动化标记。
+            # 去掉后浏览器启动参数与「手动双击打开」几乎一致，减少被极验判定的依据。
+            launch_kwargs["ignore_default_args"] = ["--enable-automation"]
             chrome = _find_chrome()
             if chrome:
                 launch_kwargs["executable_path"] = chrome
@@ -784,6 +831,18 @@ def _run_attempt(page, log, headless: bool = False) -> dict:
         used_os = False
     if not used_os:
         _cdp_drag(page, sx, sy, distance, log)
+
+    # 校验滑块是否真的被拖走：区分「坐标错、根本没拖到」和「拖到了但被判机器」。
+    try:
+        box2 = page.locator(".geetest_slider_button").first.bounding_box()
+        if box2 and box:
+            moved = box2["x"] - box["x"]
+            log(f"拖动后滑块位移={moved:.1f}px (目标 {distance:.1f}px, 方式="
+                f"{'OS真实鼠标' if used_os else 'CDP合成'})")
+            if moved < distance * 0.6:
+                log("警告: 滑块位移明显小于目标，没拖到位（多半是坐标/校准问题）")
+    except Exception:
+        pass
 
     result["stage"] = "wait_result"
     try:
