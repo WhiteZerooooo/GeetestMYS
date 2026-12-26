@@ -231,29 +231,78 @@ _DETECT_JS = r"""
 
 
 def _human_track(distance: float) -> list:
-    """生成拟人轨迹：先加速后减速，末尾轻微过冲再回正。"""
+    """拟人轨迹：缓入-快-缓出 + 随机游走抖动 + 过冲回正 + 落点停顿。
+
+    极验 V6 的行为分析会统计 mousemove 事件序列：事件密度、每步位移、
+    时间间隔、加速度曲线，以及 y 轴抖动是否规律。人手抖是随机的，
+    用固定正弦波会呈现周期性，反而更像脚本，所以这里 y 全部走随机游走。
+    """
+    total = max(float(distance), 1.0)
+    target = total + random.uniform(1.5, 4.0)      # 略微过冲，稍后回正
     track = []
     cur = 0.0
-    total = max(int(distance), 1)
-    # 过冲 1-4px
-    target = total + random.uniform(1, 4)
+    y = 0.0
     t = 0.0
-    while cur < target:
-        # 前 60% 加速，之后减速
-        progress = cur / max(target, 1)
-        speed = 1.6 + 9.0 * (1 - progress) if progress < 0.6 else 0.8 + 5.0 * (1 - progress)
-        step = max(0.6, speed * random.uniform(0.55, 1.15))
-        cur = min(cur + step, target)
-        # 每步 14~30ms：整体 1~2s 拖完，太快会被极验行为风控判机器
-        t += random.uniform(0.014, 0.03)
-        track.append([cur, random.uniform(-0.8, 0.8), t])
-    # 回正到真实距离
-    back = target - total
-    if back > 0:
-        cur = total
-        t += random.uniform(0.03, 0.07)
-        track.append([cur, random.uniform(-0.6, 0.6), t])
+    guard = 0
+    while cur < target and guard < 800:
+        guard += 1
+        progress = cur / target
+        # 速度曲线：起步加速、中段最快、临近减速
+        if progress < 0.15:
+            base_speed = 0.8 + progress / 0.15 * 2.2          # 0.8 -> 3.0
+        elif progress < 0.75:
+            base_speed = 3.0 + (progress - 0.15) / 0.6 * 2.4  # 3.0 -> 5.4
+        else:
+            base_speed = 5.4 - (progress - 0.75) / 0.25 * 4.2  # 5.4 -> 1.2
+        step = max(0.5, base_speed * random.uniform(0.55, 1.35))
+        if cur > 6 and random.random() < 0.04:
+            step = -random.uniform(0.5, 1.6)                  # 手抖回拉
+        cur = max(0.0, min(cur + step, target))
+        # y 轴随机游走 + 偶发大幅抖动
+        y += random.uniform(-0.6, 0.6)
+        if random.random() < 0.05:
+            y += random.uniform(-2.0, 2.0)
+        y = max(-3.5, min(3.5, y))
+        # 事件间隔：中段更快，首尾更慢；偶发长停顿
+        dt = random.uniform(0.008, 0.016)
+        if progress < 0.15 or progress > 0.8:
+            dt *= random.uniform(1.2, 1.8)
+        if random.random() < 0.05:
+            dt += random.uniform(0.03, 0.09)
+        t += dt
+        track.append([cur, y, t])
+    # 过冲回正：从过冲位置退回真实距离
+    back = cur - total
+    if back > 0.2:
+        n = max(int(back) + 2, 4)
+        start_x = cur
+        for i in range(1, n + 1):
+            y += random.uniform(-0.5, 0.5)
+            t += random.uniform(0.012, 0.026)
+            track.append([start_x - back * i / n, y, t])
+    # 落点后轻微停顿抖动（x 固定在目标位，只抖 y）
+    final_x = track[-1][0] if track else total
+    for _ in range(random.randint(1, 3)):
+        y += random.uniform(-0.6, 0.6)
+        t += random.uniform(0.015, 0.04)
+        track.append([final_x, y, t])
     return track
+
+
+def _approach(page, tx: float, ty: float):
+    """把光标分多步移到滑块上。一次瞬移不像真人，极验的行为分析会记账。"""
+    start_x = max(2.0, min(1276.0, tx + random.uniform(-180, 180)))
+    start_y = max(2.0, min(896.0, ty + random.uniform(-120, 120)))
+    page.mouse.move(start_x, start_y)
+    steps = random.randint(8, 16)
+    for i in range(1, steps + 1):
+        p = i / steps
+        e = 1 - (1 - p) ** 2          # 先快后慢
+        page.mouse.move(start_x + (tx - start_x) * e + random.uniform(-1.5, 1.5),
+                        start_y + (ty - start_y) * e + random.uniform(-1.5, 1.5),
+                        steps=1)
+        time.sleep(random.uniform(0.008, 0.025))
+    page.mouse.move(tx, ty, steps=1)
 
 
 def _new_result() -> dict:
@@ -584,14 +633,20 @@ def _run_attempt(page, log) -> dict:
 
     sx = box["x"] + box["width"] / 2
     sy = box["y"] + box["height"] / 2
-    # 真人看到图会先停顿一下再下手，太机械容易被行为风控
-    time.sleep(random.uniform(1.0, 2.4))
+    # 真人会先把光标移到滑块上再下手；直接瞬移到滑块位置会被行为分析记账
+    _approach(page, sx, sy)
+    # 看到图先看一眼再动手。真人手不会完全静止，停留期间带轻微抖动
+    for _ in range(random.randint(4, 9)):
+        page.mouse.move(sx + random.uniform(-1.2, 1.2),
+                        sy + random.uniform(-1.2, 1.2), steps=1)
+        time.sleep(random.uniform(0.15, 0.35))
     page.mouse.move(sx, sy)
     time.sleep(random.uniform(0.08, 0.18))
     page.mouse.down()
     time.sleep(random.uniform(0.08, 0.16))
 
     track = _human_track(distance)
+    log(f"拖拽轨迹: {len(track)} 个事件, 时长 {track[-1][2]:.2f}s, 距离 {distance}")
     last_t = 0.0
     for x, dy, t in track:
         page.mouse.move(sx + x, sy + dy, steps=1)
