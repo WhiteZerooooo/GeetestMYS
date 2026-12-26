@@ -34,8 +34,8 @@ API_SERVER = "apiv6.geetest.com"
 # 指定浏览器可执行文件；留空则自动探测系统 Chrome
 CHROME_PATH = ""
 
-# True = headless；False = 有头（服务器上由 xvfb-run 提供虚拟屏）
-HEADLESS = False
+# True = headless（无窗口，不需要桌面，关掉远程桌面也能跑）；False = 有头
+HEADLESS = True
 
 # 诊断图片输出目录
 DIAG_DIR = os.path.join(tempfile.gettempdir(), "geetest_diag")
@@ -604,7 +604,7 @@ def _solve_once(
                 except Exception as e:
                     log(f"环境指纹获取失败: {e}")
 
-                return _run_attempt(page, log)
+                return _run_attempt(page, log, headless)
             finally:
                 try:
                     browser.close()
@@ -618,7 +618,7 @@ def _solve_once(
         return result
 
 
-def _run_attempt(page, log) -> dict:
+def _run_attempt(page, log, headless: bool = False) -> dict:
     """在页面里跑一次完整求解。"""
     result = _new_result()
 
@@ -766,9 +766,13 @@ def _run_attempt(page, log) -> dict:
     sx = box["x"] + box["width"] / 2
     sy = box["y"] + box["height"] / 2
 
-    # 优先用系统级鼠标事件：CDP 注入的 mousemove 缺真实硬件特征，极验 V6 会在
-    # verify 阶段返回 error_113 forbidden；非 Windows 或注入失败时回退 CDP。
-    if not _os_drag(page, sx, sy, distance, log):
+    # headless 无窗口，系统级鼠标无处可点，直接走 CDP（这也是本机能通过的路径，
+    # 且不需要桌面、关掉远程桌面照样跑）。只有有头 Windows 才尝试系统级真实鼠标。
+    if (not headless) and os.name == "nt":
+        used_os = _os_drag(page, sx, sy, distance, log)
+    else:
+        used_os = False
+    if not used_os:
         _cdp_drag(page, sx, sy, distance, log)
 
     result["stage"] = "wait_result"
