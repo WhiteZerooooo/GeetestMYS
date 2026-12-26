@@ -84,7 +84,7 @@ def is_playwright_available() -> bool:
 
 def _build_page_html(gt: str, challenge: str) -> str:
     return """
-<!DOCTYPE html><html><head><meta charset="utf-8">
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>GeetestSolver</title>
 <script src="%s"></script>
 <script src="%s"></script>
 </head><body>
@@ -303,6 +303,138 @@ def _approach(page, tx: float, ty: float):
                         steps=1)
         time.sleep(random.uniform(0.008, 0.025))
     page.mouse.move(tx, ty, steps=1)
+
+
+def _cdp_drag(page, sx: float, sy: float, distance: float, log):
+    """用 CDP 注入鼠标事件拖动（非 Windows 或系统级鼠标不可用时的回退方案）。"""
+    _approach(page, sx, sy)
+    for _ in range(random.randint(4, 9)):
+        page.mouse.move(sx + random.uniform(-1.2, 1.2),
+                        sy + random.uniform(-1.2, 1.2), steps=1)
+        time.sleep(random.uniform(0.15, 0.35))
+    page.mouse.move(sx, sy)
+    time.sleep(random.uniform(0.08, 0.18))
+    page.mouse.down()
+    time.sleep(random.uniform(0.08, 0.16))
+
+    track = _human_track(distance)
+    log(f"CDP 拖拽轨迹: {len(track)} 个事件, 时长 {track[-1][2]:.2f}s, 距离 {distance}")
+    last_t = 0.0
+    for x, dy, t in track:
+        page.mouse.move(sx + x, sy + dy, steps=1)
+        dt = t - last_t
+        last_t = t
+        if dt > 0:
+            time.sleep(dt)
+    time.sleep(random.uniform(0.08, 0.18))
+    page.mouse.up()
+
+
+def _os_drag(page, sx: float, sy: float, distance: float, log) -> bool:
+    """用 Windows 系统级鼠标事件拖动滑块，让浏览器收到与物理鼠标一致的输入。
+
+    CDP 的 Input.dispatchMouseEvent 合成的 mousemove 缺少真实硬件的底层特征，
+    极验 V6 的行为分析会在 verify 阶段直接返回 error_113 forbidden。手动拖拽
+    （真实硬件事件）能过、脚本过不去，差别就在这里，所以这里改走系统级注入。
+    仅 Windows 可用；其它平台或注入失败时返回 False，由调用方回退 CDP。
+    """
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        user32.SetProcessDPIAware()
+    except Exception as e:
+        log(f"系统级鼠标不可用，回退 CDP: {e}")
+        return False
+
+    sw = user32.GetSystemMetrics(0) or 1280
+    sh = user32.GetSystemMetrics(1) or 900
+    MOUSEEVENTF_MOVE = 0x0001
+    MOUSEEVENTF_LEFTDOWN = 0x0002
+    MOUSEEVENTF_LEFTUP = 0x0004
+    MOUSEEVENTF_ABSOLUTE = 0x8000
+
+    def move_to(x, y):
+        # 走输入队列注入移动（mouse_event），比 SetCursorPos 更接近真实硬件，
+        # 会同时产生 WM_MOUSEMOVE 与原始指针事件，浏览器无法与物理鼠标区分。
+        nx = int(round(x * 65535 / max(sw - 1, 1)))
+        ny = int(round(y * 65535 / max(sh - 1, 1)))
+        user32.mouse_event(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, nx, ny, 0, 0)
+
+    try:
+        page.bring_to_front()
+    except Exception:
+        pass
+    time.sleep(0.3)
+
+    # 校准视口原点在屏幕坐标中的位置：事件的 screenX - clientX 即视口左上角。
+    # 这样不用去猜 Chrome 工具栏高度/边框/DPI，运行期实测最稳。
+    try:
+        page.evaluate("""() => {
+            window.__lm = null;
+            if (!window.__lmHooked) {
+                window.__lmHooked = true;
+                window.addEventListener('mousemove',
+                    e => { window.__lm = [e.clientX, e.clientY, e.screenX, e.screenY]; }, true);
+            }
+        }""")
+        move_to(400, 400)
+        time.sleep(0.06)
+        move_to(402, 402)
+        time.sleep(0.1)
+        m = page.evaluate("window.__lm")
+        dpr = page.evaluate("window.devicePixelRatio || 1") or 1
+    except Exception as e:
+        log(f"坐标校准失败，回退 CDP: {e}")
+        return False
+    if not m:
+        log("坐标校准失败（未收到 mousemove），回退 CDP")
+        return False
+    ox = m[2] - m[0]   # 视口原点 X（CSS px）
+    oy = m[3] - m[1]   # 视口原点 Y（CSS px）
+
+    def to_phys(px, py):
+        return int(round((ox + px) * dpr)), int(round((oy + py) * dpr))
+
+    bx, by = to_phys(sx, sy)
+    log(f"OS 拖动: 视口原点=({ox:.0f},{oy:.0f}) dpr={dpr} 按钮屏幕坐标=({bx},{by})")
+
+    # 从附近位置移向滑块，像真人一样接近
+    ax = bx + random.randint(-160, 160)
+    ay = by + random.randint(-110, 110)
+    move_to(ax, ay)
+    time.sleep(random.uniform(0.05, 0.12))
+    steps = random.randint(10, 18)
+    for i in range(1, steps + 1):
+        p = i / steps
+        e = 1 - (1 - p) ** 2
+        move_to(int(round(ax + (bx - ax) * e + random.uniform(-1.5, 1.5))),
+                int(round(ay + (by - ay) * e + random.uniform(-1.5, 1.5))))
+        time.sleep(random.uniform(0.01, 0.02))
+    move_to(bx, by)
+    # 看一眼再动手，停留期间光标轻微抖动
+    for _ in range(random.randint(4, 8)):
+        move_to(bx + random.randint(-1, 1), by + random.randint(-1, 1))
+        time.sleep(random.uniform(0.12, 0.3))
+    move_to(bx, by)
+    time.sleep(random.uniform(0.06, 0.14))
+
+    user32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+    time.sleep(random.uniform(0.08, 0.16))
+
+    track = _human_track(distance)
+    log(f"OS 拖拽轨迹: {len(track)} 个事件, 时长 {track[-1][2]:.2f}s, 距离 {distance}")
+    last_t = 0.0
+    for x, dy, t in track:
+        move_to(bx + int(round(x)), by + int(round(dy)))
+        dt = t - last_t
+        last_t = t
+        if dt > 0:
+            time.sleep(dt)
+    time.sleep(random.uniform(0.08, 0.18))
+    user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+    return True
 
 
 def _new_result() -> dict:
@@ -633,29 +765,11 @@ def _run_attempt(page, log) -> dict:
 
     sx = box["x"] + box["width"] / 2
     sy = box["y"] + box["height"] / 2
-    # 真人会先把光标移到滑块上再下手；直接瞬移到滑块位置会被行为分析记账
-    _approach(page, sx, sy)
-    # 看到图先看一眼再动手。真人手不会完全静止，停留期间带轻微抖动
-    for _ in range(random.randint(4, 9)):
-        page.mouse.move(sx + random.uniform(-1.2, 1.2),
-                        sy + random.uniform(-1.2, 1.2), steps=1)
-        time.sleep(random.uniform(0.15, 0.35))
-    page.mouse.move(sx, sy)
-    time.sleep(random.uniform(0.08, 0.18))
-    page.mouse.down()
-    time.sleep(random.uniform(0.08, 0.16))
 
-    track = _human_track(distance)
-    log(f"拖拽轨迹: {len(track)} 个事件, 时长 {track[-1][2]:.2f}s, 距离 {distance}")
-    last_t = 0.0
-    for x, dy, t in track:
-        page.mouse.move(sx + x, sy + dy, steps=1)
-        dt = t - last_t
-        last_t = t
-        if dt > 0:
-            time.sleep(dt)
-    time.sleep(random.uniform(0.08, 0.18))
-    page.mouse.up()
+    # 优先用系统级鼠标事件：CDP 注入的 mousemove 缺真实硬件特征，极验 V6 会在
+    # verify 阶段返回 error_113 forbidden；非 Windows 或注入失败时回退 CDP。
+    if not _os_drag(page, sx, sy, distance, log):
+        _cdp_drag(page, sx, sy, distance, log)
 
     result["stage"] = "wait_result"
     try:
