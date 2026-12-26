@@ -359,6 +359,10 @@ def _solve_once(
                             f"origin={h.get('origin')} cookie={h.get('cookie')}")
                         if body:
                             log(f"  POST({len(body)}): {body[:120]}")
+                        else:
+                            from urllib.parse import urlparse, parse_qs
+                            q = parse_qs(urlparse(req.url).query)
+                            log(f"  GET url长度={len(req.url)} w长度={len(q.get('w', [''])[0])}")
 
                 def _on_response(resp):
                     if "geetest.com" in resp.url and ("ajax.php" in resp.url or "get.php" in resp.url):
@@ -370,12 +374,24 @@ def _solve_once(
 
                 page.on("request", _on_request)
                 page.on("response", _on_response)
+                # 老版 geetest.6.0.9.js 在新版 Chrome 上可能初始化报错，
+                # 报错后 w 就是废的（表现为 error_03 param decrypt error）
+                page.on("pageerror", lambda e: log(f"JS错误: {e}"))
 
                 log("极验接口使用浏览器直连，不经过中转")
 
                 result["stage"] = "load_page"
                 html = _build_page_html(gt, challenge)
-                page.set_content(html, wait_until="domcontentloaded", timeout=timeout)
+                # 必须用真实 http 源承载页面：about:blank 是不透明源，
+                # document.cookie / localStorage 会抛异常，极验提交时才去读
+                # get.php 阶段存下的加密 key，读不到就会用错 key 加密，
+                # 表现为「探测 ajax.php 正常、提交 ajax.php 却 error_03」
+                page.route("http://geetest.local/**",
+                           lambda route: route.fulfill(
+                               status=200,
+                               content_type="text/html; charset=utf-8",
+                               body=html))
+                page.goto("http://geetest.local/", wait_until="domcontentloaded", timeout=timeout)
 
                 # 等组件就绪
                 try:
