@@ -241,6 +241,23 @@ def solve_slide_with_playwright(
     headless: Optional[bool] = None,
     timeout: int = 30000,
 ) -> dict:
+    """外层：error_03（param decrypt error）是组件初始化时的偶发错位，
+    它不会消耗 challenge，可以直接用同一个 challenge 重来，因此自动重试一次。"""
+    result = _solve_once(gt, challenge, headless, timeout)
+    if not result.get("success") and "error_03" in str(result.get("error", "")):
+        print("[playwright_slide] error_03 参数解密失败，用同一 challenge 重试一次")
+        retry = _solve_once(gt, challenge, headless, timeout)
+        retry["retried"] = True
+        return retry
+    return result
+
+
+def _solve_once(
+    gt: str,
+    challenge: str,
+    headless: Optional[bool] = None,
+    timeout: int = 30000,
+) -> dict:
     """用浏览器求解极验滑块。
 
     headless 为 None 时用模块常量 HEADLESS（服务器上由 xvfb 提供虚拟屏走有头模式）。
